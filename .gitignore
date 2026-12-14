@@ -1,7 +1,16 @@
 node_modules
 .next
-.env*.local
+.vercel
 .env
+.env.*
+!.env.example
 next-env.d.ts
 *.tsbuildinfo
+*.log
+*.pem
+*.key
+*.p12
+*.pfx
+*service-account*.json
 scratch/
+.tmp-tests/

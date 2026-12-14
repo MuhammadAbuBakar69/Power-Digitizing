@@ -12,6 +12,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { getSite } from "@/lib/tenant";
+import { jsonLdString } from "@/lib/seo";
 
 export const metadata: Metadata = {
   title: "Vector Art & Embroidery Digitizing Services",
@@ -101,7 +102,7 @@ export default async function ServicesPage() {
     <div className="min-h-screen bg-background text-foreground">
       <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+        dangerouslySetInnerHTML={{ __html: jsonLdString(jsonLd) }}
       />
 
       {/* ─── Section 1: Hero ─── */}

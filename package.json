@@ -7,7 +7,10 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "tsc -p tsconfig.test.json && node --test .tmp-tests/tests/*.test.js",
+    "secrets:scan": "node scripts/scan-secrets.mjs",
+    "prepare": "git config core.hooksPath .githooks"
   },
   "dependencies": {
     "@vercel/analytics": "^2.0.1",

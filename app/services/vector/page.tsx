@@ -22,6 +22,7 @@ import {
   Zap,
 } from "lucide-react";
 import { getSite } from "@/lib/tenant";
+import { jsonLdString } from "@/lib/seo";
 
 export const metadata: Metadata = {
   title: "Vector Conversion Service | Raster to Vector Art",
@@ -253,7 +254,7 @@ export default async function VectorServicePage() {
     <div className="min-h-screen bg-background text-foreground">
       <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+        dangerouslySetInnerHTML={{ __html: jsonLdString(jsonLd) }}
       />
 
       {/* ─── 1. HERO SECTION ─── */}

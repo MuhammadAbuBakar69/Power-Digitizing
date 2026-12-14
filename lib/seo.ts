@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import type { SiteConfig } from "@/config/types";
+import { safeJsonForScript } from "./xss";
 
 export function buildMetadata(site: SiteConfig, origin: string): Metadata {
   const og = site.seo.ogImage ? [{ url: site.seo.ogImage }] : undefined;
@@ -60,7 +61,7 @@ export function faqJsonLd(site: SiteConfig) {
   };
 }
 
-/** Escapes "<" so tenant content can never close the script tag. */
+/** Escapes "<", ">", "&", and JS line terminators so content can never break out of a script tag. */
 export function jsonLdString(data: unknown): string {
-  return JSON.stringify(data).replace(/</g, "\\u003c");
+  return safeJsonForScript(data);
 }

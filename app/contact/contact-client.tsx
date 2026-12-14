@@ -53,7 +53,6 @@ export function ContactClient({ site }: { site: SiteConfig }) {
         email,
         services,
         message,
-        toEmail: "jeffsmith.powerdigitizing@gmail.com",
         createdAt: serverTimestamp(),
       }).catch((firestoreErr) => {
         console.warn("Firestore contact save warning:", firestoreErr);

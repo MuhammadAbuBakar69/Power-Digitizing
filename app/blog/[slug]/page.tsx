@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { BLOG_POSTS, getBlogPostBySlug } from "@/config/blogs";
 import { getSite, getOrigin } from "@/lib/tenant";
+import { jsonLdString } from "@/lib/seo";
 import {
   TableOfContents,
   BlogFaqAccordion,
@@ -170,7 +171,7 @@ export default async function BlogPostPage({ params }: Props) {
       {/* Structured Schema.org Markup for SEO Rich Snippets */}
       <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(schemaJsonLd) }}
+        dangerouslySetInnerHTML={{ __html: jsonLdString(schemaJsonLd) }}
       />
 
       <article className="min-h-screen bg-background pt-28 pb-24">

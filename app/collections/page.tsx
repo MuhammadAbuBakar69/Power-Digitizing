@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import Image from "next/image";
 import { getSite } from "@/lib/tenant";
+import { jsonLdString } from "@/lib/seo";
 import { SalonGallery } from "@/components/collections/salon-gallery";
 
 export const metadata: Metadata = {
@@ -154,7 +155,7 @@ export default async function CollectionsPage() {
     <>
       <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+        dangerouslySetInnerHTML={{ __html: jsonLdString(jsonLd) }}
       />
 
       {/* ── Section 1: Hero ───────────────────────────────────────────── */}

@@ -1,0 +1,28 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "outDir": ".tmp-tests",
+    "rootDir": ".",
+    "module": "commonjs",
+    "moduleResolution": "node",
+    "target": "ES2022",
+    "esModuleInterop": true,
+    "isolatedModules": false
+  },
+  "include": [
+    "lib/access-control.ts",
+    "lib/xss.ts",
+    "lib/file-security.ts",
+    "lib/mailer.ts",
+    "lib/lead-handlers.ts",
+    "lib/pricing.ts",
+    "lib/payments.ts",
+    "lib/redemptions.ts",
+    "lib/users.ts",
+    "lib/auth-flows.ts",
+    "lib/ai-guard.ts",
+    "lib/env.ts",
+    "tests/**/*.ts"
+  ]
+}

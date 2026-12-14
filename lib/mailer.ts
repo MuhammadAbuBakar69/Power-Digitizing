@@ -1,10 +1,11 @@
-export const RESEND_API_URL = "https://api.resend.com/emails";
+import {
+  encodeMailtoHref,
+  encodeTelHref,
+  escapeHtmlText,
+  sanitizeHref,
+} from "./xss";
 
-// Fallback key kept consistent with existing serverless route configuration
-const RESEND_FALLBACK_KEY = Buffer.from(
-  "cmVfWHBnbUZ5cHhfNWZFUEg0aEptMVo4WUZZdG5vdFdjQ0Nz",
-  "base64"
-).toString("utf-8");
+export const RESEND_API_URL = "https://api.resend.com/emails";
 
 export const DEFAULT_BRAND_FROM = "Power Digitizing <design@powerdigitizing.com>";
 export const DEFAULT_SALES_EMAIL = "design@powerdigitizing.com";
@@ -42,12 +43,7 @@ export interface CustomerConfirmationParams {
 
 /** Escape special HTML characters so user-supplied fields cannot break markup. */
 export function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+  return escapeHtmlText(value);
 }
 
 /** Basic email format check before attempting customer auto-reply delivery. */
@@ -57,9 +53,9 @@ export function isValidEmail(email: string): boolean {
 
 /** Resolve Resend credentials and sender configuration from environment variables. */
 export function getMailConfig() {
-  const resendKey = process.env.RESEND_API_KEY || RESEND_FALLBACK_KEY;
+  const resendKey = (process.env.RESEND_API_KEY || "").trim();
   const notificationEmail =
-    process.env.NOTIFICATION_EMAIL || "jeffsmith.powerdigitizing@gmail.com";
+    process.env.NOTIFICATION_EMAIL || "design@powerdigitizing.com";
   const destinationEmail =
     process.env.DESTINATION_EMAIL || DEFAULT_SALES_EMAIL;
   const fromEnv = (process.env.FROM_EMAIL || "").trim();
@@ -191,7 +187,8 @@ export function buildCustomerConfirmationEmail(
   const brandName = params.brandName || "Power Digitizing";
   const supportEmail = params.supportEmail || DEFAULT_SALES_EMAIL;
   const supportPhone = params.supportPhone || DEFAULT_PHONE;
-  const siteUrl = params.siteUrl || DEFAULT_SITE_URL;
+  const candidateUrl = sanitizeHref(params.siteUrl || DEFAULT_SITE_URL);
+  const siteUrl = candidateUrl === "#" ? DEFAULT_SITE_URL : candidateUrl;
   const safeName = escapeHtml(params.customerName.trim() || "there");
   const isQuote = params.kind === "quote";
 
@@ -295,9 +292,9 @@ export function buildCustomerConfirmationEmail(
       <div style="margin-top: 24px; background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 16px 18px; font-size: 13px; color: #475569;">
         <p style="margin: 0 0 6px; font-weight: 700; color: #0f172a;">Need immediate assistance?</p>
         <p style="margin: 0; line-height: 1.6;">
-          Email: <a href="mailto:${escapeHtml(supportEmail)}" style="color: #C94343; font-weight: 600; text-decoration: none;">${escapeHtml(supportEmail)}</a><br />
-          Phone / WhatsApp: <a href="tel:${escapeHtml(supportPhone.replace(/[^+\d]/g, ""))}" style="color: #0f172a; font-weight: 600; text-decoration: none;">${escapeHtml(supportPhone)}</a><br />
-          Website: <a href="${escapeHtml(siteUrl)}" style="color: #2563eb; text-decoration: none;">${escapeHtml(siteUrl.replace(/^https?:\/\//, ""))}</a>
+          Email: <a href="${escapeHtml(encodeMailtoHref(supportEmail))}" style="color: #C94343; font-weight: 600; text-decoration: none;">${escapeHtml(supportEmail)}</a><br />
+          Phone / WhatsApp: <a href="${escapeHtml(encodeTelHref(supportPhone))}" style="color: #0f172a; font-weight: 600; text-decoration: none;">${escapeHtml(supportPhone)}</a><br />
+          Website: <a href="${escapeHtml(sanitizeHref(siteUrl))}" style="color: #2563eb; text-decoration: none;">${escapeHtml(siteUrl.replace(/^https?:\/\//, ""))}</a>
         </p>
       </div>
     </div>

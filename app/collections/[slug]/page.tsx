@@ -3,6 +3,7 @@ import Image from "next/image";
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { getSite } from "@/lib/tenant";
+import { jsonLdString } from "@/lib/seo";
 import {
   CheckCircle2,
   ChevronRight,
@@ -1088,11 +1089,11 @@ export default async function CollectionDetailPage({
     <div className="min-h-screen bg-[#FBF9F5] text-[#1E1E1E]">
       <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+        dangerouslySetInnerHTML={{ __html: jsonLdString(jsonLd) }}
       />
       <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(faqJsonLd) }}
+        dangerouslySetInnerHTML={{ __html: jsonLdString(faqJsonLd) }}
       />
 
       {/* ── A1 & A2. HERO SECTION ─────────────────────────────────────────── */}

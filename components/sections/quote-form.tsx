@@ -51,7 +51,6 @@ export function QuoteForm() {
           fileSize: file?.size || 0,
           fileType: file?.type || "",
           fileData,
-          toEmail: "jeffsmith.powerdigitizing@gmail.com",
           createdAt: serverTimestamp(),
         }).catch((firestoreErr) => {
           console.warn("Firestore quote backup warning:", firestoreErr);
@@ -82,7 +81,7 @@ export function QuoteForm() {
       setStatusMessage(
         error instanceof Error
           ? error.message
-          : "Could not send quote request. Please email us directly at jeffsmith.powerdigitizing@gmail.com."
+          : "Could not send quote request. Please email us directly at design@powerdigitizing.com."
       );
     }
   }

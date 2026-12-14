@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { CompanyClient } from "./company-client";
+import { jsonLdString } from "@/lib/seo";
 import { getSite, getOrigin } from "@/lib/tenant";
 
 export async function generateMetadata(): Promise<Metadata> {
@@ -69,7 +70,7 @@ export default async function CompanyPage() {
     <>
       <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+        dangerouslySetInnerHTML={{ __html: jsonLdString(jsonLd) }}
       />
       <CompanyClient />
     </>
