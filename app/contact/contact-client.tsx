@@ -269,7 +269,7 @@ export function ContactClient({ site }: { site: SiteConfig }) {
                       </div>
                       <h3 className="font-display text-xl font-bold">Message Received!</h3>
                       <p className="text-xs sm:text-sm text-white/90 max-w-sm mx-auto leading-relaxed">
-                        Thank you, <strong>{name || "friend"}</strong>. Our senior digitizers will review your project details and get back to you within 2 hours.
+                        Thank you, <strong>{name || "friend"}</strong>. Our sales team has received your inquiry and will follow up within 10 to 15 minutes. A confirmation email has also been sent to your inbox.
                       </p>
                       <button
                         type="button"

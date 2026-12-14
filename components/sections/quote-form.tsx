@@ -75,7 +75,7 @@ export function QuoteForm() {
       form.reset();
       setFileName("");
       setStatus("success");
-      setStatusMessage("Thank you! Your quote request has been received. Our team will review your project and get in touch shortly.");
+      setStatusMessage("Thank you for your quote request! Our sales team will follow up within 10 to 15 minutes. A confirmation email has also been sent to your inbox.");
     } catch (error) {
       console.error("Quote submit error:", error);
       setStatus("error");
