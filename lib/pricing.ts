@@ -6,6 +6,7 @@ import {
   extractClientIp,
   isTrustedRequestOrigin,
 } from "./access-control";
+import { findUnsafeQueryKeys, safeRecordLookup } from "./query-security";
 
 export interface CatalogProduct {
   sku: string;
@@ -171,22 +172,26 @@ const ADMIN_ONLY_PRICING_KEYS = new Set([
   "customunitpricecents",
 ]);
 
-const checkoutItemSchema = z.object({
-  sku: z.string().trim().min(1).max(64),
-  quantity: z.number().int().positive().max(100000),
-});
+const checkoutItemSchema = z
+  .object({
+    sku: z.string().trim().min(1).max(64),
+    quantity: z.number().int().positive().max(100000),
+  })
+  .strict();
 
-const checkoutRequestSchema = z.object({
-  items: z.array(checkoutItemSchema).min(1, "At least one item is required.").max(25),
-  shippingState: z
-    .string()
-    .trim()
-    .toUpperCase()
-    .regex(/^[A-Z]{2}$/, "Use a 2-letter US state code.")
-    .default("DE"),
-  promoCode: z.string().trim().toUpperCase().max(32).optional(),
-  manualDiscountCents: z.number().int().nonnegative().max(1000000).optional(),
-});
+const checkoutRequestSchema = z
+  .object({
+    items: z.array(checkoutItemSchema).min(1, "At least one item is required.").max(25),
+    shippingState: z
+      .string()
+      .trim()
+      .toUpperCase()
+      .regex(/^[A-Z]{2}$/, "Use a 2-letter US state code.")
+      .default("DE"),
+    promoCode: z.string().trim().toUpperCase().max(32).optional(),
+    manualDiscountCents: z.number().int().nonnegative().max(1000000).optional(),
+  })
+  .strict();
 
 export interface ComputedLineItem {
   sku: string;
@@ -283,6 +288,15 @@ export function calculateTrustedOrderTotals(
     };
   }
 
+  const unsafeKeys = findUnsafeQueryKeys(rawPayload);
+  if (unsafeKeys.length > 0) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Checkout payload contains disallowed operator or prototype keys.",
+    };
+  }
+
   const parsed = checkoutRequestSchema.safeParse(rawPayload);
   if (!parsed.success) {
     return {
@@ -304,7 +318,7 @@ export function calculateTrustedOrderTotals(
   // Merge duplicate SKUs before MOQ/tier calculation so clients cannot split quantities to game rules
   const mergedQtyBySku = new Map<string, number>();
   for (const item of items) {
-    const product = PRICING_CATALOG[item.sku];
+    const product = safeRecordLookup(PRICING_CATALOG, item.sku);
     if (!product) {
       return {
         ok: false,
@@ -328,7 +342,10 @@ export function calculateTrustedOrderTotals(
   let volumeDiscountCents = 0;
 
   for (const [sku, quantity] of mergedQtyBySku.entries()) {
-    const product = PRICING_CATALOG[sku];
+    const product = safeRecordLookup(PRICING_CATALOG, sku);
+    if (!product) {
+      return { ok: false, status: 400, error: `Unknown product SKU: ${sku}.` };
+    }
     if (quantity < product.minQuantity) {
       return {
         ok: false,
@@ -365,7 +382,7 @@ export function calculateTrustedOrderTotals(
   let appliedPromoCode: string | null = null;
   let promoDiscountCents = 0;
   if (promoCode) {
-    const promo = PROMO_CODES[promoCode];
+    const promo = safeRecordLookup(PROMO_CODES, promoCode);
     if (!promo) {
       return { ok: false, status: 400, error: "Invalid promo code." };
     }
@@ -408,7 +425,7 @@ export function calculateTrustedOrderTotals(
     );
   }
 
-  const taxRateBps = STATE_TAX_BPS[shippingState] ?? 0;
+  const taxRateBps = safeRecordLookup(STATE_TAX_BPS, shippingState) ?? 0;
   const taxCents = Math.round((taxableSubtotalCents * taxRateBps) / 10000);
   const totalCents = netOrderCents + taxCents;
 

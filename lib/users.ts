@@ -10,6 +10,7 @@ import {
   validateResourceId,
   type AdminTokenPayload,
 } from "./access-control";
+import { findUnsafeQueryKeys, parseStrictQueryParams } from "./query-security";
 
 export const VALID_ROLES = ["customer", "staff", "admin"] as const;
 export type RoleName = (typeof VALID_ROLES)[number];
@@ -216,32 +217,38 @@ export async function hashPassword(password: string): Promise<string> {
   return `pbkdf2_sha256$100000$${toHex(salt)}$${toHex(new Uint8Array(bits))}`;
 }
 
-const registerSchema = z.object({
-  email: z.string().trim().email("A valid email is required.").max(254),
-  password: z
-    .string()
-    .min(10, "Password must be at least 10 characters.")
-    .max(128),
-  name: z.string().trim().min(1, "Name is required.").max(120),
-  phone: z.string().trim().max(40).optional().default(""),
-  company: z.string().trim().max(120).optional().default(""),
-});
+const registerSchema = z
+  .object({
+    email: z.string().trim().email("A valid email is required.").max(254),
+    password: z
+      .string()
+      .min(10, "Password must be at least 10 characters.")
+      .max(128),
+    name: z.string().trim().min(1, "Name is required.").max(120),
+    phone: z.string().trim().max(40).optional().default(""),
+    company: z.string().trim().max(120).optional().default(""),
+  })
+  .strict();
 
-const profilePatchSchema = z.object({
-  name: z.string().trim().min(1).max(120).optional(),
-  phone: z.string().trim().max(40).optional(),
-  company: z.string().trim().max(120).optional(),
-  shippingState: z
-    .string()
-    .trim()
-    .toUpperCase()
-    .regex(/^[A-Z]{2}$/, "Use a 2-letter US state code.")
-    .optional(),
-});
+const profilePatchSchema = z
+  .object({
+    name: z.string().trim().min(1).max(120).optional(),
+    phone: z.string().trim().max(40).optional(),
+    company: z.string().trim().max(120).optional(),
+    shippingState: z
+      .string()
+      .trim()
+      .toUpperCase()
+      .regex(/^[A-Z]{2}$/, "Use a 2-letter US state code.")
+      .optional(),
+  })
+  .strict();
 
-const roleAssignSchema = z.object({
-  role: z.enum(VALID_ROLES),
-});
+const roleAssignSchema = z
+  .object({
+    role: z.enum(VALID_ROLES),
+  })
+  .strict();
 
 function userJsonResponse(
   body: Record<string, unknown>,
@@ -316,6 +323,13 @@ export async function handleRegisterPost(
         error: `Unauthorized privileged field(s): ${privilegedHits.join(", ")}.`,
       },
       403
+    );
+  }
+
+  if (findUnsafeQueryKeys(rawBody).length > 0) {
+    return userJsonResponse(
+      { success: false, error: "Payload contains disallowed operator or prototype keys." },
+      400
     );
   }
 
@@ -431,8 +445,13 @@ export async function handleProfileRequest(
   }
 
   const store = options.store ?? defaultUserStore;
-  const url = new URL(request.url);
-  const requestedUserId = url.searchParams.get("userId") ?? auth.principal.sub;
+  const parsedQuery = parseStrictQueryParams(request.url, {
+    userId: z.string().trim().min(1).max(64).optional(),
+  });
+  if (!parsedQuery.ok) {
+    return userJsonResponse({ success: false, error: parsedQuery.error }, parsedQuery.status);
+  }
+  const requestedUserId = parsedQuery.data.userId ?? auth.principal.sub;
   const userIdCheck = validateResourceId(requestedUserId, "userId");
   if (!userIdCheck.valid) {
     return userJsonResponse(
@@ -487,6 +506,13 @@ export async function handleProfileRequest(
         error: `Forbidden modification of privileged field(s): ${privilegedHits.join(", ")}.`,
       },
       403
+    );
+  }
+
+  if (findUnsafeQueryKeys(rawBody).length > 0) {
+    return userJsonResponse(
+      { success: false, error: "Payload contains disallowed operator or prototype keys." },
+      400
     );
   }
 
@@ -587,6 +613,13 @@ export async function handleAdminRoleAssignPatch(
         error: "Permissions and tenantId cannot be set directly by callers.",
       },
       403
+    );
+  }
+
+  if (findUnsafeQueryKeys(rawBody).length > 0) {
+    return userJsonResponse(
+      { success: false, error: "Payload contains disallowed operator or prototype keys." },
+      400
     );
   }
 

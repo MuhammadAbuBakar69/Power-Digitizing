@@ -4,6 +4,7 @@ import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { getSite } from "@/lib/tenant";
 import { jsonLdString } from "@/lib/seo";
+import { safeRecordLookup, validateSlug } from "@/lib/query-security";
 import {
   CheckCircle2,
   ChevronRight,
@@ -1006,13 +1007,16 @@ export async function generateMetadata({
 }: {
   params: Promise<{ slug: string }>;
 }): Promise<Metadata> {
-  let { slug } = await params;
-  if (SLUG_ALIASES[slug]) slug = SLUG_ALIASES[slug];
+  const { slug: rawSlug } = await params;
+  const slugCheck = validateSlug(rawSlug);
+  if (!slugCheck.valid) return {};
+
+  const slug = safeRecordLookup(SLUG_ALIASES, slugCheck.value) ?? slugCheck.value;
   const site = await getSite();
   const collection = site.collections.find((c) => c.slug === slug);
   if (!collection) return {};
 
-  const details = collectionDetails[slug];
+  const details = safeRecordLookup(collectionDetails, slug);
   const title = details?.meta?.title ?? `${collection.name} | Free Proof, No Setup Fees`;
   const description = details?.meta?.description ?? collection.description;
   const keywords = details?.meta?.keywords ?? `custom ${collection.name.toLowerCase()}`;
@@ -1038,15 +1042,20 @@ export default async function CollectionDetailPage({
 }: {
   params: Promise<{ slug: string }>;
 }) {
-  const { slug } = await params;
-  if (SLUG_ALIASES[slug]) {
-    redirect(`/collections/${SLUG_ALIASES[slug]}`);
+  const { slug: rawSlug } = await params;
+  const slugCheck = validateSlug(rawSlug);
+  if (!slugCheck.valid) notFound();
+
+  const slug = slugCheck.value;
+  const aliasTarget = safeRecordLookup(SLUG_ALIASES, slug);
+  if (aliasTarget) {
+    redirect(`/collections/${aliasTarget}`);
   }
   const site = await getSite();
   const collection = site.collections.find((c) => c.slug === slug);
   if (!collection) notFound();
 
-  const details = collectionDetails[slug];
+  const details = safeRecordLookup(collectionDetails, slug);
   if (!details) notFound();
 
   const isLeather = slug === "leather-patches";

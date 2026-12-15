@@ -14,6 +14,7 @@ import {
 import { PRICING_CATALOG } from "./pricing";
 import { defaultOrderStore, type OrderStore } from "./payments";
 import { hasPermission, type Permission } from "./users";
+import { findUnsafeQueryKeys, safeRecordLookup } from "./query-security";
 
 export type AiToolName =
   | "lookup_catalog_pricing"
@@ -345,13 +346,22 @@ export async function executeAuthorizedToolCall(params: {
   confirmToken?: string;
   orderStore?: OrderStore;
 }): Promise<ToolExecutionResult> {
-  const spec = AI_TOOL_REGISTRY[params.toolName];
+  const spec = safeRecordLookup(AI_TOOL_REGISTRY, params.toolName);
   if (!spec) {
     return {
       status: "denied",
       tool: params.toolName,
       httpStatus: 403,
       error: "Unknown or disallowed tool.",
+    };
+  }
+
+  if (findUnsafeQueryKeys(params.args).length > 0) {
+    return {
+      status: "denied",
+      tool: params.toolName,
+      httpStatus: 400,
+      error: "Tool arguments contain disallowed operator or prototype keys.",
     };
   }
 
@@ -388,7 +398,7 @@ export async function executeAuthorizedToolCall(params: {
           error: "Invalid SKU argument.",
         };
       }
-      const product = PRICING_CATALOG[parsed.data.sku];
+      const product = safeRecordLookup(PRICING_CATALOG, parsed.data.sku);
       if (!product) {
         return {
           status: "denied",
@@ -563,21 +573,25 @@ export async function executeAuthorizedToolCall(params: {
   }
 }
 
-const assistantRequestSchema = z.object({
-  message: z.string().trim().min(1, "Message is required.").max(2000),
-  retrievedDocs: z
-    .array(
-      z.object({
-        id: z.string().trim().min(1).max(64),
-        source: z.string().trim().min(1).max(120),
-        content: z.string().max(4000),
-      })
-    )
-    .max(10)
-    .optional()
-    .default([]),
-  confirmToken: z.string().trim().min(10).max(2048).optional(),
-});
+const assistantRequestSchema = z
+  .object({
+    message: z.string().trim().min(1, "Message is required.").max(2000),
+    retrievedDocs: z
+      .array(
+        z
+          .object({
+            id: z.string().trim().min(1).max(64),
+            source: z.string().trim().min(1).max(120),
+            content: z.string().max(4000),
+          })
+          .strict()
+      )
+      .max(10)
+      .optional()
+      .default([]),
+    confirmToken: z.string().trim().min(10).max(2048).optional(),
+  })
+  .strict();
 
 export type ModelGeneratorFn = (
   envelope: SafePromptEnvelope
@@ -679,6 +693,13 @@ export async function handleAiAssistantPost(
         403
       );
     }
+  }
+
+  if (findUnsafeQueryKeys(rawBody).length > 0) {
+    return aiJsonResponse(
+      { success: false, error: "Request contains disallowed operator or prototype keys." },
+      400
+    );
   }
 
   const parsed = assistantRequestSchema.safeParse(rawBody);

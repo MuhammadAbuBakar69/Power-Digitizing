@@ -1,3 +1,5 @@
+import { validateSlug } from "@/lib/query-security";
+
 export interface BlogPost {
   slug: string;
   title: string;
@@ -798,5 +800,7 @@ With free digital proofs, zero minimum order quantities, and 7-14 day production
 ];
 
 export function getBlogPostBySlug(slug: string): BlogPost | undefined {
-  return BLOG_POSTS.find((p) => p.slug === slug);
+  const check = validateSlug(slug);
+  if (!check.valid) return undefined;
+  return BLOG_POSTS.find((p) => p.slug === check.value);
 }

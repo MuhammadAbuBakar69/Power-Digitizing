@@ -24,6 +24,11 @@ import {
 } from "./mailer";
 import { hasPermission } from "./users";
 import { validateUploadedFile, type ValidatedUpload } from "./file-security";
+import {
+  FORBIDDEN_OBJECT_KEYS,
+  findUnsafeQueryKeys,
+  parseStrictQueryParams,
+} from "./query-security";
 
 export interface BrandContext {
   brandName: string;
@@ -41,41 +46,45 @@ const DEFAULT_BRAND_CONTEXT: BrandContext = {
 
 const MAX_EMAIL_ATTACHMENT_BYTES = 3.5 * 1024 * 1024;
 
-const contactSchema = z.object({
-  name: z.string().trim().min(1, "Name is required.").max(120, "Name is too long."),
-  email: z.string().trim().email("A valid email address is required.").max(254),
-  message: z.string().trim().min(1, "Message is required.").max(5000, "Message is too long."),
-  services: z
-    .union([
-      z.array(z.string().trim().min(1).max(100)).max(15),
-      z.string().trim().max(300),
-    ])
-    .optional(),
-});
+const contactSchema = z
+  .object({
+    name: z.string().trim().min(1, "Name is required.").max(120, "Name is too long."),
+    email: z.string().trim().email("A valid email address is required.").max(254),
+    message: z.string().trim().min(1, "Message is required.").max(5000, "Message is too long."),
+    services: z
+      .union([
+        z.array(z.string().trim().min(1).max(100)).max(15),
+        z.string().trim().max(300),
+      ])
+      .optional(),
+  })
+  .strict();
 
-const quoteSchema = z.object({
-  name: z.string().trim().min(1, "Name is required.").max(120, "Name is too long."),
-  email: z.string().trim().email("A valid email address is required.").max(254),
-  phone: z.string().trim().max(40).optional().default(""),
-  category: z.string().trim().max(100).optional().default(""),
-  quantity: z
-    .string()
-    .trim()
-    .max(12)
-    .refine(
-      (val) => {
-        if (!val) return true;
-        if (!/^\d+$/.test(val)) return false;
-        const n = Number(val);
-        return Number.isSafeInteger(n) && n >= 1 && n <= 100000;
-      },
-      { message: "Quantity must be a positive whole number between 1 and 100,000." }
-    )
-    .optional()
-    .default(""),
-  zip: z.string().trim().max(20).optional().default(""),
-  details: z.string().trim().max(5000).optional().default(""),
-});
+const quoteSchema = z
+  .object({
+    name: z.string().trim().min(1, "Name is required.").max(120, "Name is too long."),
+    email: z.string().trim().email("A valid email address is required.").max(254),
+    phone: z.string().trim().max(40).optional().default(""),
+    category: z.string().trim().max(100).optional().default(""),
+    quantity: z
+      .string()
+      .trim()
+      .max(12)
+      .refine(
+        (val) => {
+          if (!val) return true;
+          if (!/^\d+$/.test(val)) return false;
+          const n = Number(val);
+          return Number.isSafeInteger(n) && n >= 1 && n <= 100000;
+        },
+        { message: "Quantity must be a positive whole number between 1 and 100,000." }
+      )
+      .optional()
+      .default(""),
+    zip: z.string().trim().max(20).optional().default(""),
+    details: z.string().trim().max(5000).optional().default(""),
+  })
+  .strict();
 
 function jsonResponse(
   body: Record<string, unknown>,
@@ -152,6 +161,16 @@ export async function handleContactPost(
           error: "Forbidden resource identifier or privilege parameter.",
         },
         403
+      );
+    }
+
+    if (findUnsafeQueryKeys(rawBody).length > 0) {
+      return jsonResponse(
+        {
+          success: false,
+          error: "Request contains disallowed operator or prototype keys.",
+        },
+        400
       );
     }
 
@@ -324,6 +343,18 @@ export async function handleQuotePost(
         },
         403
       );
+    }
+
+    for (const key of formData.keys()) {
+      if (FORBIDDEN_OBJECT_KEYS.has(key) || key.startsWith("$") || key.includes(".")) {
+        return jsonResponse(
+          {
+            success: false,
+            error: "Form contains disallowed operator or prototype keys.",
+          },
+          400
+        );
+      }
     }
 
     const parsed = quoteSchema.safeParse({
@@ -579,10 +610,19 @@ export async function handleAdminAuditGet(request: Request): Promise<Response> {
     );
   }
 
-  const url = new URL(request.url);
-  const requestedTenantId = url.searchParams.get("tenantId") ?? undefined;
-  const requestedUserId =
-    url.searchParams.get("userId") ?? auth.principal.sub;
+  const parsedQuery = parseStrictQueryParams(request.url, {
+    tenantId: z.string().trim().min(1).max(64).optional(),
+    userId: z.string().trim().min(1).max(64).optional(),
+  });
+  if (!parsedQuery.ok) {
+    return jsonResponse(
+      { success: false, error: parsedQuery.error },
+      parsedQuery.status
+    );
+  }
+
+  const requestedTenantId = parsedQuery.data.tenantId;
+  const requestedUserId = parsedQuery.data.userId ?? auth.principal.sub;
   const scopeDecision = authorizeUserScope(
     auth.principal,
     requestedUserId,

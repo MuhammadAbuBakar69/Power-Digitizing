@@ -14,8 +14,6 @@ import {
   Globe,
 } from "lucide-react";
 import type { SiteConfig } from "@/config/types";
-import { db } from "@/lib/firebase";
-import { collection, addDoc, serverTimestamp } from "firebase/firestore";
 
 export function ContactClient({ site }: { site: SiteConfig }) {
   const [name, setName] = useState("");
@@ -46,22 +44,7 @@ export function ContactClient({ site }: { site: SiteConfig }) {
     e.preventDefault();
     setLoading(true);
 
-    // 1. Asynchronously backup contact message to Firestore without blocking
-    try {
-      addDoc(collection(db, "contacts"), {
-        name,
-        email,
-        services,
-        message,
-        createdAt: serverTimestamp(),
-      }).catch((firestoreErr) => {
-        console.warn("Firestore contact save warning:", firestoreErr);
-      });
-    } catch (backupErr) {
-      console.warn("Pre-submission backup skipped:", backupErr);
-    }
-
-    // 2. Dispatch email notification via /api/contact
+    // Dispatch validated contact submission strictly through the server endpoint
     try {
       const response = await fetch("/api/contact", {
         method: "POST",

@@ -2,8 +2,6 @@
 
 import { useState } from "react";
 import { ArrowUpRight, Clock3, Globe2, Palette, Upload, CheckCircle2, AlertCircle } from "lucide-react";
-import { db } from "@/lib/firebase";
-import { collection, addDoc, serverTimestamp } from "firebase/firestore";
 
 export function QuoteForm() {
   const [status, setStatus] = useState<"idle" | "sending" | "success" | "error">("idle");
@@ -18,48 +16,8 @@ export function QuoteForm() {
     setStatusMessage("");
     try {
       const formData = new FormData(form);
-      const name = String(formData.get("name") || "").trim();
-      const email = String(formData.get("email") || "").trim();
-      const phone = String(formData.get("phone") || "").trim();
-      const category = String(formData.get("category") || "").trim();
-      const quantity = String(formData.get("quantity") || "").trim();
-      const zip = String(formData.get("zip") || "").trim();
-      const details = String(formData.get("details") || "").trim();
-      const file = formData.get("attachment") as File | null;
 
-      // 1. Asynchronously backup to Firestore without blocking form submission
-      try {
-        let fileData = "";
-        if (file && file.size > 0 && file.size <= 500 * 1024) {
-          const reader = new FileReader();
-          fileData = await new Promise<string>((resolve) => {
-            reader.onload = () => resolve(String(reader.result || ""));
-            reader.onerror = () => resolve("");
-            reader.readAsDataURL(file);
-          });
-        }
-
-        addDoc(collection(db, "quotes"), {
-          name,
-          email,
-          phone,
-          category,
-          quantity: quantity ? Number(quantity) || quantity : "",
-          zip,
-          details,
-          fileName: file?.name || "",
-          fileSize: file?.size || 0,
-          fileType: file?.type || "",
-          fileData,
-          createdAt: serverTimestamp(),
-        }).catch((firestoreErr) => {
-          console.warn("Firestore quote backup warning:", firestoreErr);
-        });
-      } catch (backupErr) {
-        console.warn("Pre-submission backup skipped:", backupErr);
-      }
-
-      // 2. Dispatch email notification via /api/quote
+      // Dispatch validated quote request and file attachment strictly through the server endpoint
       const response = await fetch("/api/quote", {
         method: "POST",
         body: formData,

@@ -20,6 +20,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { BLOG_CATEGORIES, BLOG_POSTS } from "@/config/blogs";
+import { filterCatalogItems } from "@/lib/query-security";
 import { ProductionGlossary } from "@/components/blog/production-glossary";
 import { MachineMatrix } from "@/components/blog/machine-matrix";
 
@@ -34,13 +35,12 @@ export function BlogClient() {
   const featuredPost = BLOG_POSTS.find((p) => p.featured) || BLOG_POSTS[0];
   const secondaryFeatured = BLOG_POSTS.slice(1, 3);
 
-  const filteredPosts = BLOG_POSTS.filter((post) => {
-    const matchesCategory = selectedCategory === "All" || post.category === selectedCategory;
-    const matchesSearch =
-      post.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      post.excerpt.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      post.tags.some((t) => t.toLowerCase().includes(searchQuery.toLowerCase()));
-    return matchesCategory && matchesSearch;
+  const { items: filteredPosts } = filterCatalogItems(BLOG_POSTS, {
+    category: selectedCategory,
+    allowedCategories: BLOG_CATEGORIES,
+    searchQuery,
+    getCategory: (post) => post.category,
+    getSearchableTexts: (post) => [post.title, post.excerpt, ...post.tags],
   });
 
   const displayedPosts = filteredPosts.slice(0, visibleCount);

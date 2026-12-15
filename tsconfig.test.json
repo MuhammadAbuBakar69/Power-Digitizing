@@ -23,6 +23,7 @@
     "lib/auth-flows.ts",
     "lib/ai-guard.ts",
     "lib/env.ts",
+    "lib/query-security.ts",
     "tests/**/*.ts"
   ]
 }
