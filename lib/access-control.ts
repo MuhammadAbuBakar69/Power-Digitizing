@@ -1,3 +1,9 @@
+import {
+  defaultBoundedRateLimitStore,
+  extractTrustedClientIp,
+} from "./request-guards";
+import { generateOpaqueToken } from "./crypto-random";
+
 /**
  * Centralized server-side access control, authentication, authorization,
  * origin/CSRF verification, tenant host sanitization, and rate limiting.
@@ -7,8 +13,19 @@
  */
 
 export const ADMIN_SESSION_COOKIE = "pd_admin_session";
+export const REFRESH_TOKEN_COOKIE = "pd_refresh_token";
+export const JWT_ISSUER = "powerdigitizing-auth";
+export const JWT_AUDIENCE = "powerdigitizing-api";
+export const TRUSTED_JWT_ALGORITHMS = new Set<string>(["HS256"]);
 
-const MIN_SECRET_LENGTH = 16;
+export type TokenPurpose = "session" | "refresh" | "mfa_pending" | "ai_confirm";
+
+const MIN_SECRET_LENGTH = 32;
+const MAX_CLOCK_SKEW_SEC = 5;
+const MAX_SESSION_TTL_SEC = 3600;
+const MAX_REFRESH_TTL_SEC = 7 * 24 * 3600;
+const DEFAULT_ACTIVE_KID = "k1";
+const DEFAULT_PREVIOUS_KID = "k0";
 const HOSTNAME_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
 
 /** Explicit allowlist of public static/page routes. */
@@ -51,6 +68,8 @@ export const PUBLIC_API_METHODS: Record<string, readonly string[]> = {
   "/api/payments/webhook": ["POST"],
   "/api/auth/register": ["POST"],
   "/api/auth/login": ["POST"],
+  "/api/auth/refresh": ["POST"],
+  "/api/auth/csrf": ["GET"],
   "/api/auth/2fa/verify": ["POST"],
   "/api/auth/otp/request": ["POST"],
   "/api/auth/otp/verify": ["POST"],
@@ -82,6 +101,11 @@ export interface AdminTokenPayload {
   role: string;
   exp: number;
   iat?: number;
+  nbf?: number;
+  iss?: string;
+  aud?: string;
+  purpose?: TokenPurpose;
+  familyId?: string;
   tenantId?: string;
   jti?: string;
   amr?: readonly string[];
@@ -274,47 +298,162 @@ function fromBase64Url(input: string): Uint8Array | null {
   }
 }
 
-async function importHmacKey(secret: string): Promise<CryptoKey> {
+export interface JwtSignOptions {
+  secretOverride?: string;
+  kid?: string;
+  purpose?: TokenPurpose;
+}
+
+export interface JwtVerifyOptions {
+  secretOverride?: string;
+  expectedPurpose?: TokenPurpose;
+  expectedIssuer?: string;
+  expectedAudience?: string;
+  nowSec?: number;
+}
+
+function getExpectedIssuer(): string {
+  return (process.env.JWT_ISSUER ?? "").trim() || JWT_ISSUER;
+}
+
+function getExpectedAudience(): string {
+  return (process.env.JWT_AUDIENCE ?? "").trim() || JWT_AUDIENCE;
+}
+
+function resolveSigningKeyring(
+  purpose: TokenPurpose,
+  secretOverride?: string
+): { activeKid: string; keys: Map<string, string> } {
+  const keys = new Map<string, string>();
+  const activeKid = (process.env.JWT_ACTIVE_KID ?? "").trim() || DEFAULT_ACTIVE_KID;
+  const previousKid =
+    (process.env.JWT_PREVIOUS_KID ?? "").trim() || DEFAULT_PREVIOUS_KID;
+
+  if (secretOverride) {
+    const clean = getConfiguredSecret(secretOverride);
+    if (clean) keys.set(activeKid, clean);
+    return { activeKid, keys };
+  }
+
+  const primarySecret = getConfiguredSecret(process.env.ADMIN_SESSION_SECRET);
+  if (purpose === "refresh") {
+    const refreshSecret = getConfiguredSecret(process.env.JWT_REFRESH_SECRET);
+    const activeRefresh = refreshSecret || primarySecret;
+    if (activeRefresh) keys.set(activeKid, activeRefresh);
+
+    const prevRefresh = getConfiguredSecret(
+      process.env.JWT_REFRESH_PREVIOUS_SECRET ??
+        process.env.ADMIN_SESSION_PREVIOUS_SECRET
+    );
+    if (prevRefresh && previousKid !== activeKid) {
+      keys.set(previousKid, prevRefresh);
+    }
+    return { activeKid, keys };
+  }
+
+  if (primarySecret) keys.set(activeKid, primarySecret);
+  const previousSecret = getConfiguredSecret(
+    process.env.ADMIN_SESSION_PREVIOUS_SECRET
+  );
+  if (previousSecret && previousKid !== activeKid) {
+    keys.set(previousKid, previousSecret);
+  }
+  return { activeKid, keys };
+}
+
+async function importHmacKey(
+  secret: string,
+  kid: string,
+  domain: "access" | "refresh"
+): Promise<CryptoKey> {
   const enc = new TextEncoder();
+  const derivedRaw = await crypto.subtle.digest(
+    "SHA-256",
+    enc.encode(`pd-jwt:${domain}:${kid}:${secret}`)
+  );
   return crypto.subtle.importKey(
     "raw",
-    enc.encode(secret),
+    derivedRaw,
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign", "verify"]
   );
 }
 
+function inferTokenPurpose(
+  payload: AdminTokenPayload,
+  override?: TokenPurpose
+): TokenPurpose {
+  if (override) return override;
+  if (payload.purpose) return payload.purpose;
+  if (payload.role === "mfa_pending") return "mfa_pending";
+  if (payload.role === "ai_confirm") return "ai_confirm";
+  return "session";
+}
+
 /**
- * Issue a signed HMAC-SHA256 session token (useful for server login handlers and tests).
+ * Issue a standard 3-part HS256 JWT (`header.payload.sig`) with explicit `kid`,
+ * `iss`, `aud`, `iat`, `nbf`, `exp`, `jti`, and `purpose` claims.
  */
 export async function signAdminSessionToken(
   payload: AdminTokenPayload,
-  secretOverride?: string
+  secretOrOptions?: string | JwtSignOptions
 ): Promise<string> {
-  const secret = getConfiguredSecret(
-    secretOverride ?? process.env.ADMIN_SESSION_SECRET
-  );
+  const opts: JwtSignOptions =
+    typeof secretOrOptions === "string"
+      ? { secretOverride: secretOrOptions }
+      : (secretOrOptions ?? {});
+
+  const purpose = inferTokenPurpose(payload, opts.purpose);
+  const keyring = resolveSigningKeyring(purpose, opts.secretOverride);
+  const kid = opts.kid ?? keyring.activeKid;
+  const secret = keyring.keys.get(kid);
   if (!secret) {
-    throw new Error("ADMIN_SESSION_SECRET is not configured (min 16 chars).");
+    throw new Error("ADMIN_SESSION_SECRET is not configured (min 32 chars).");
   }
 
+  const nowSec = Math.floor(Date.now() / 1000);
+  const iat = payload.iat ?? nowSec;
+  const fullPayload: AdminTokenPayload = {
+    ...payload,
+    iss: payload.iss ?? getExpectedIssuer(),
+    aud: payload.aud ?? getExpectedAudience(),
+    iat,
+    nbf: payload.nbf ?? iat,
+    jti: payload.jti ?? generateOpaqueToken(32),
+    purpose,
+  };
+
   const enc = new TextEncoder();
-  const bodyB64 = toBase64Url(enc.encode(JSON.stringify(payload)));
-  const key = await importHmacKey(secret);
-  const sigBuf = await crypto.subtle.sign("HMAC", key, enc.encode(bodyB64));
+  const headerB64 = toBase64Url(
+    enc.encode(JSON.stringify({ alg: "HS256", typ: "JWT", kid }))
+  );
+  const payloadB64 = toBase64Url(enc.encode(JSON.stringify(fullPayload)));
+  const signingInput = `${headerB64}.${payloadB64}`;
+
+  const domain = purpose === "refresh" ? "refresh" : "access";
+  const key = await importHmacKey(secret, kid, domain);
+  const sigBuf = await crypto.subtle.sign("HMAC", key, enc.encode(signingInput));
   const sigB64 = toBase64Url(new Uint8Array(sigBuf));
-  return `${bodyB64}.${sigB64}`;
+  return `${signingInput}.${sigB64}`;
 }
 
 export async function verifySessionToken(
   token: string,
-  secretOverride?: string
+  secretOrOptions?: string | JwtVerifyOptions
 ): Promise<AdminAuthResult> {
-  const secret = getConfiguredSecret(
-    secretOverride ?? process.env.ADMIN_SESSION_SECRET
-  );
-  if (!secret) {
+  const opts: JwtVerifyOptions =
+    typeof secretOrOptions === "string"
+      ? { secretOverride: secretOrOptions }
+      : (secretOrOptions ?? {});
+
+  const expectedPurpose = opts.expectedPurpose ?? "session";
+  const expectedIssuer = opts.expectedIssuer ?? getExpectedIssuer();
+  const expectedAudience = opts.expectedAudience ?? getExpectedAudience();
+  const nowSec = opts.nowSec ?? Math.floor(Date.now() / 1000);
+
+  const keyring = resolveSigningKeyring(expectedPurpose, opts.secretOverride);
+  if (keyring.keys.size === 0) {
     return {
       authenticated: false,
       authorized: false,
@@ -324,29 +463,64 @@ export async function verifySessionToken(
   }
 
   const parts = token.split(".");
-  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
     return {
       authenticated: false,
       authorized: false,
       status: 401,
-      reason: "Malformed session token.",
+      reason: "Malformed JWT.",
     };
   }
 
-  const [bodyB64, sigB64] = parts;
+  const [headerB64, payloadB64, sigB64] = parts;
+  const headerBytes = fromBase64Url(headerB64);
+  const payloadBytes = fromBase64Url(payloadB64);
   const sigBytes = fromBase64Url(sigB64);
-  const bodyBytes = fromBase64Url(bodyB64);
-  if (!sigBytes || !bodyBytes) {
+  if (!headerBytes || !payloadBytes || !sigBytes) {
     return {
       authenticated: false,
       authorized: false,
       status: 401,
-      reason: "Invalid token encoding.",
+      reason: "Invalid JWT encoding.",
     };
   }
 
   try {
-    const key = await importHmacKey(secret);
+    const header = JSON.parse(new TextDecoder().decode(headerBytes)) as Record<
+      string,
+      unknown
+    >;
+    if (
+      !header ||
+      typeof header !== "object" ||
+      Array.isArray(header) ||
+      typeof header.alg !== "string" ||
+      !TRUSTED_JWT_ALGORITHMS.has(header.alg) ||
+      header.typ !== "JWT" ||
+      header.crit !== undefined ||
+      typeof header.kid !== "string" ||
+      !header.kid
+    ) {
+      return {
+        authenticated: false,
+        authorized: false,
+        status: 401,
+        reason: "Untrusted or malformed JWT header.",
+      };
+    }
+
+    const secret = keyring.keys.get(header.kid);
+    if (!secret) {
+      return {
+        authenticated: false,
+        authorized: false,
+        status: 401,
+        reason: "Unknown JWT signing key identifier.",
+      };
+    }
+
+    const domain = expectedPurpose === "refresh" ? "refresh" : "access";
+    const key = await importHmacKey(secret, header.kid, domain);
     const enc = new TextEncoder();
     const valid = await crypto.subtle.verify(
       "HMAC",
@@ -355,7 +529,7 @@ export async function verifySessionToken(
         sigBytes.byteOffset,
         sigBytes.byteOffset + sigBytes.byteLength
       ) as ArrayBuffer,
-      enc.encode(bodyB64)
+      enc.encode(`${headerB64}.${payloadB64}`)
     );
     if (!valid) {
       return {
@@ -366,15 +540,21 @@ export async function verifySessionToken(
       };
     }
 
-    const decoded = JSON.parse(new TextDecoder().decode(bodyBytes)) as Partial<
+    const decoded = JSON.parse(new TextDecoder().decode(payloadBytes)) as Partial<
       AdminTokenPayload
     >;
     if (
+      !decoded ||
+      typeof decoded !== "object" ||
+      Array.isArray(decoded) ||
       typeof decoded.sub !== "string" ||
       !decoded.sub.trim() ||
       typeof decoded.exp !== "number" ||
       !Number.isFinite(decoded.exp) ||
       typeof decoded.role !== "string" ||
+      typeof decoded.iss !== "string" ||
+      typeof decoded.aud !== "string" ||
+      typeof decoded.purpose !== "string" ||
       (decoded.tenantId !== undefined && typeof decoded.tenantId !== "string")
     ) {
       return {
@@ -385,13 +565,49 @@ export async function verifySessionToken(
       };
     }
 
-    const nowSec = Math.floor(Date.now() / 1000);
+    if (decoded.iss !== expectedIssuer || decoded.aud !== expectedAudience) {
+      return {
+        authenticated: false,
+        authorized: false,
+        status: 401,
+        reason: "Invalid token issuer or audience.",
+      };
+    }
+
     if (decoded.exp <= nowSec) {
       return {
         authenticated: false,
         authorized: false,
         status: 401,
         reason: "Session token has expired.",
+      };
+    }
+
+    if (
+      decoded.nbf !== undefined &&
+      (!Number.isFinite(decoded.nbf) || decoded.nbf > nowSec + MAX_CLOCK_SKEW_SEC)
+    ) {
+      return {
+        authenticated: false,
+        authorized: false,
+        status: 401,
+        reason: "Token is not valid yet.",
+      };
+    }
+
+    const maxLifetimeSec =
+      expectedPurpose === "refresh" ? MAX_REFRESH_TTL_SEC : MAX_SESSION_TTL_SEC;
+    if (
+      decoded.iat !== undefined &&
+      (!Number.isFinite(decoded.iat) ||
+        decoded.iat > nowSec + MAX_CLOCK_SKEW_SEC ||
+        decoded.exp - decoded.iat > maxLifetimeSec)
+    ) {
+      return {
+        authenticated: false,
+        authorized: false,
+        status: 401,
+        reason: "Invalid token lifetime or issued-at claim.",
       };
     }
 
@@ -404,6 +620,15 @@ export async function verifySessionToken(
       };
     }
 
+    if (decoded.purpose !== expectedPurpose) {
+      return {
+        authenticated: true,
+        authorized: false,
+        status: 403,
+        reason: `Token purpose '${decoded.purpose}' cannot be used for '${expectedPurpose}'.`,
+      };
+    }
+
     return {
       authenticated: true,
       authorized: true,
@@ -412,6 +637,11 @@ export async function verifySessionToken(
         role: decoded.role,
         exp: decoded.exp,
         iat: decoded.iat,
+        nbf: decoded.nbf,
+        iss: decoded.iss,
+        aud: decoded.aud,
+        purpose: decoded.purpose,
+        familyId: decoded.familyId,
         tenantId: decoded.tenantId,
         jti: decoded.jti,
         amr: decoded.amr,
@@ -429,14 +659,21 @@ export async function verifySessionToken(
 }
 
 /**
- * Verify an HMAC-SHA256 admin session token and check expiration + admin role.
+ * Verify an HS256 admin session JWT and check expiration, issuer, audience, purpose, and admin role.
  * Fails closed whenever the server secret is unconfigured.
  */
 export async function verifyAdminSessionToken(
   token: string,
-  secretOverride?: string
+  secretOrOptions?: string | JwtVerifyOptions
 ): Promise<AdminAuthResult> {
-  const result = await verifySessionToken(token, secretOverride);
+  const opts: JwtVerifyOptions =
+    typeof secretOrOptions === "string"
+      ? { secretOverride: secretOrOptions }
+      : (secretOrOptions ?? {});
+  const result = await verifySessionToken(token, {
+    ...opts,
+    expectedPurpose: opts.expectedPurpose ?? "session",
+  });
   if (!result.authenticated || !result.authorized) {
     return result;
   }
@@ -537,8 +774,12 @@ export function authorizeObjectAccess(
     return { allowed: false, status: 400, reason: idCheck.reason };
   }
 
-  // Cross-tenant isolation applies to ALL roles with a bound tenantId (including tenant admins)
-  if (principal.tenantId && principal.tenantId !== resource.tenantId) {
+  // Cross-tenant isolation applies strictly to ALL roles and service accounts (require non-empty matching tenantId)
+  if (
+    typeof principal.tenantId !== "string" ||
+    !principal.tenantId.trim() ||
+    principal.tenantId !== resource.tenantId
+  ) {
     return {
       allowed: false,
       status: denyStatus,
@@ -601,7 +842,7 @@ async function verifyConstantTimeApiKey(
   return diff === 0;
 }
 
-function extractCookieValue(cookieHeader: string | null, name: string): string {
+export function extractCookieValue(cookieHeader: string | null, name: string): string {
   if (!cookieHeader) return "";
   const cookies = cookieHeader.split(";");
   for (const part of cookies) {
@@ -692,12 +933,15 @@ export async function authenticateAdminRequest(
       configuredApiKey
     );
     if (match) {
+      const boundTenant =
+        (process.env.ADMIN_SERVICE_TENANT_ID ?? "").trim() || "powerdigitizing";
       return {
         authenticated: true,
         authorized: true,
         principal: {
           sub: "admin-api-key",
           role: "admin",
+          tenantId: boundTenant,
           exp: Math.floor(Date.now() / 1000) + 60,
         },
         method: "api_key",
@@ -720,35 +964,51 @@ export async function authenticateAdminRequest(
 }
 
 /**
- * Verify that browser-originated POST requests come from a trusted same-origin
- * host (or explicit ALLOWED_ORIGINS), blocking cross-site forged submissions.
+ * Verify that browser-originated requests come from a trusted same-origin
+ * host (or explicit ALLOWED_ORIGINS), validating `Sec-Fetch-Site`, `Origin`,
+ * and `Referer` fallback to block cross-site forged submissions.
  */
 export function isTrustedRequestOrigin(
   headers: Headers,
   allowedDomains: readonly string[] = []
 ): boolean {
   const originHeader = (headers.get("origin") ?? "").trim();
+  const refererHeader = (headers.get("referer") ?? "").trim();
   const secFetchSite = (headers.get("sec-fetch-site") ?? "").trim().toLowerCase();
 
   if (secFetchSite === "cross-site") {
     return false;
   }
 
-  if (!originHeader) {
-    // Allow non-browser / same-origin requests without Origin unless explicitly cross-site
+  const candidateUrl = originHeader || refererHeader;
+  if (!candidateUrl) {
+    // Reject same-site (subdomain) POSTs lacking Origin/Referer, allow direct non-browser calls
+    if (secFetchSite === "same-site") {
+      return false;
+    }
     return true;
   }
 
-  let originHost = "";
+  let parsedUrl: URL;
   try {
-    originHost = sanitizeTenantHost(new URL(originHeader).hostname);
+    parsedUrl = new URL(candidateUrl);
   } catch {
     return false;
   }
-  if (!originHost) return false;
+
+  const forwardedProto = (headers.get("x-forwarded-proto") ?? "")
+    .split(",")[0]
+    .trim()
+    .toLowerCase();
+  if (forwardedProto === "https" && parsedUrl.protocol !== "https:") {
+    return false;
+  }
+
+  const sourceHost = sanitizeTenantHost(parsedUrl.hostname);
+  if (!sourceHost) return false;
 
   const requestHost = resolveRequestHost(headers);
-  if (requestHost && originHost === requestHost) {
+  if (requestHost && sourceHost === requestHost) {
     return true;
   }
 
@@ -761,55 +1021,31 @@ export function isTrustedRequestOrigin(
   return allowlist.some((pattern) => {
     const clean = pattern.toLowerCase().trim();
     if (clean.startsWith("*.")) {
-      return originHost.endsWith(clean.slice(1));
+      return sourceHost.endsWith(clean.slice(1));
     }
-    return originHost === clean;
+    return sourceHost === clean;
   });
 }
-
-/** Simple in-memory sliding-window rate limiter per client IP + scope. */
-const rateLimitStore = new Map<string, number[]>();
 
 export function checkRateLimit(
   key: string,
   limit = 10,
   windowMs = 60_000
 ): { allowed: boolean; remaining: number; retryAfterSeconds: number } {
-  const now = Date.now();
-  const windowStart = now - windowMs;
-  const existing = (rateLimitStore.get(key) ?? []).filter(
-    (ts) => ts > windowStart
-  );
-
-  if (existing.length >= limit) {
-    const oldest = existing[0] ?? now;
-    const retryAfterSeconds = Math.max(
-      1,
-      Math.ceil((oldest + windowMs - now) / 1000)
-    );
-    rateLimitStore.set(key, existing);
-    return { allowed: false, remaining: 0, retryAfterSeconds };
-  }
-
-  existing.push(now);
-  rateLimitStore.set(key, existing);
+  const decision = defaultBoundedRateLimitStore.consumeSync(key, limit, windowMs);
   return {
-    allowed: true,
-    remaining: Math.max(0, limit - existing.length),
-    retryAfterSeconds: 0,
+    allowed: decision.allowed,
+    remaining: decision.remaining,
+    retryAfterSeconds: decision.retryAfterSeconds,
   };
 }
 
 export function resetRateLimitStore(): void {
-  rateLimitStore.clear();
+  defaultBoundedRateLimitStore.clear();
 }
 
 export function extractClientIp(headers: Headers): string {
-  const forwarded = (headers.get("x-forwarded-for") ?? "")
-    .split(",")[0]
-    .trim();
-  const realIp = (headers.get("x-real-ip") ?? "").trim();
-  return forwarded || realIp || "unknown";
+  return extractTrustedClientIp(headers);
 }
 
 export const PAGE_CSP_DIRECTIVES = [
@@ -866,6 +1102,12 @@ const userRevokedBeforeSec = new Map<string, number>();
 
 export function revokeSessionById(jti: string, expSec: number): void {
   if (!jti) return;
+  if (revokedTokenIds.size >= 50_000) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (const [id, exp] of revokedTokenIds.entries()) {
+      if (exp <= nowSec) revokedTokenIds.delete(id);
+    }
+  }
   revokedTokenIds.set(jti, expSec);
 }
 
@@ -929,6 +1171,36 @@ export function buildLogoutCookieHeader(
     "Max-Age=0",
     "HttpOnly",
     "SameSite=Lax",
+  ];
+  if (secure) parts.push("Secure");
+  return parts.join("; ");
+}
+
+export function buildRefreshCookieHeader(
+  token: string,
+  maxAgeSeconds = MAX_REFRESH_TTL_SEC,
+  secure = process.env.NODE_ENV === "production"
+): string {
+  const parts = [
+    `${REFRESH_TOKEN_COOKIE}=${encodeURIComponent(token)}`,
+    "Path=/api/auth",
+    `Max-Age=${maxAgeSeconds}`,
+    "HttpOnly",
+    "SameSite=Strict",
+  ];
+  if (secure) parts.push("Secure");
+  return parts.join("; ");
+}
+
+export function buildClearRefreshCookieHeader(
+  secure = process.env.NODE_ENV === "production"
+): string {
+  const parts = [
+    `${REFRESH_TOKEN_COOKIE}=`,
+    "Path=/api/auth",
+    "Max-Age=0",
+    "HttpOnly",
+    "SameSite=Strict",
   ];
   if (secure) parts.push("Secure");
   return parts.join("; ");

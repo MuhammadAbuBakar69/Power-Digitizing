@@ -2,19 +2,24 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     function isSignedIn() {
-      return request.auth != null && request.auth.uid != null;
+      return request.auth != null
+        && request.auth.uid is string
+        && request.auth.uid.size() > 0;
     }
 
     function isOwner(data) {
       return isSignedIn()
         && data.ownerId is string
+        && data.ownerId.size() > 0
         && data.ownerId == request.auth.uid;
     }
 
     function sameTenant(data) {
       return isSignedIn()
         && request.auth.token.tenantId is string
+        && request.auth.token.tenantId.size() > 0
         && data.tenantId is string
+        && data.tenantId.size() > 0
         && data.tenantId == request.auth.token.tenantId;
     }
 
@@ -55,9 +60,14 @@ service cloud.firestore {
           'id', 'ownerId', 'tenantId', 'name', 'mimeType', 'sizeBytes',
           'sharedWith', 'createdAt', 'updatedAt'
         ])
+        && request.resource.data.id == documentId
         && request.resource.data.name is string
         && request.resource.data.name.size() > 0
         && request.resource.data.name.size() <= 120
+        && request.resource.data.mimeType is string
+        && request.resource.data.mimeType.matches('^(application/pdf|application/postscript|image/(png|jpeg|webp))$')
+        && request.resource.data.sharedWith is list
+        && request.resource.data.sharedWith.size() <= 20
         && request.resource.data.sizeBytes is int
         && request.resource.data.sizeBytes > 0
         && request.resource.data.sizeBytes <= 10 * 1024 * 1024
@@ -67,6 +77,7 @@ service cloud.firestore {
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'name', 'sharedWith', 'updatedAt'
         ])
+        && (!('sharedWith' in request.resource.data) || (request.resource.data.sharedWith is list && request.resource.data.sharedWith.size() <= 20))
         && request.resource.data.ownerId == resource.data.ownerId
         && request.resource.data.tenantId == resource.data.tenantId
         && request.resource.data.createdAt == resource.data.createdAt;
@@ -120,6 +131,29 @@ service cloud.firestore {
     match /redemptions/{redemptionId} {
       allow read: if isOwner(resource.data) && sameTenant(resource.data);
       allow write: if false;
+    }
+
+    match /files/{fileId} {
+      allow read: if (isOwner(resource.data) && sameTenant(resource.data))
+        || isTenantAdmin(resource.data);
+      allow write: if false;
+    }
+
+    // Privileged service-account-only collections: blocked from all client SDKs (even tenant admins)
+    match /auditLogs/{logId} {
+      allow read, write: if false;
+    }
+
+    match /refreshTokens/{jti} {
+      allow read, write: if false;
+    }
+
+    match /authChallenges/{challengeId} {
+      allow read, write: if false;
+    }
+
+    match /adminConfig/{docId} {
+      allow read, write: if false;
     }
 
     // Deny-by-default for everything else

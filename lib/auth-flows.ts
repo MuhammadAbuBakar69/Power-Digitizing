@@ -1,11 +1,15 @@
 import { z } from "zod";
 import {
+  REFRESH_TOKEN_COOKIE,
   applySecurityHeaders,
   authenticateSessionRequest,
+  buildClearRefreshCookieHeader,
   buildLogoutCookieHeader,
+  buildRefreshCookieHeader,
   buildSessionCookieHeader,
   checkRateLimit,
   extractClientIp,
+  extractCookieValue,
   isTrustedRequestOrigin,
   revokeAllUserSessions,
   revokeSessionById,
@@ -18,6 +22,19 @@ import {
   type UserAccountRecord,
   type UserStore,
 } from "./users";
+import {
+  generateCsprngBytes,
+  generateCsprngPrefixedId,
+  generateOpaqueToken,
+  generateSecureDecimalOtp,
+  sha256Hex,
+} from "./crypto-random";
+import {
+  buildClearCsrfCookieHeader,
+  buildCsrfCookieHeader,
+  generateSignedCsrfToken,
+  verifyCsrfForCookieRequest,
+} from "./csrf";
 
 export type ChallengePurpose = "email_otp" | "2fa_login" | "account_recovery";
 
@@ -72,14 +89,7 @@ function constantTimeEqualHex(a: string, b: string): boolean {
 
 /** Generate a cryptographically uniform 6-digit OTP using rejection sampling. */
 export function generateSecureOtp(): string {
-  const buf = new Uint32Array(1);
-  const limit = Math.floor(0x100000000 / 1_000_000) * 1_000_000;
-  while (true) {
-    crypto.getRandomValues(buf);
-    if (buf[0] < limit) {
-      return String(buf[0] % 1_000_000).padStart(6, "0");
-    }
-  }
+  return generateSecureDecimalOtp(6);
 }
 
 async function hashOtpCode(saltHex: string, code: string): Promise<string> {
@@ -158,15 +168,21 @@ export class AtomicAuthChallengeStore {
       const ttlMs =
         params.ttlMs ??
         (params.purpose === "account_recovery" ? RECOVERY_TTL_MS : OTP_TTL_MS);
-      const code = params.code ?? generateSecureOtp();
-      const saltBytes = new Uint8Array(16);
-      crypto.getRandomValues(saltBytes);
-      const saltHex = toHex(saltBytes);
+      const code =
+        params.code ??
+        (params.purpose === "account_recovery"
+          ? generateOpaqueToken(32)
+          : generateSecureOtp());
+      const saltHex = toHex(generateCsprngBytes(16));
       const codeHashHex = await hashOtpCode(saltHex, code);
-      const challengeId = `chl_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+      const challengeId = generateCsprngPrefixedId("chl", 16);
 
-      // Invalidate any prior unconsumed challenge for the same user + purpose
-      for (const existing of this.challenges.values()) {
+      // Purge expired challenges and invalidate prior unconsumed challenges for same user + purpose
+      for (const [id, existing] of this.challenges.entries()) {
+        if (nowMs >= existing.expiresAtMs && existing.consumed) {
+          this.challenges.delete(id);
+          continue;
+        }
         if (
           existing.userId === params.userId &&
           existing.purpose === params.purpose &&
@@ -318,10 +334,172 @@ export class AtomicAuthChallengeStore {
 
 export const defaultAuthChallengeStore = new AtomicAuthChallengeStore();
 
+export interface RefreshTokenRecord {
+  jti: string;
+  familyId: string;
+  userId: string;
+  tenantId: string;
+  amr: readonly string[];
+  expiresAtSec: number;
+  consumed: boolean;
+  revoked: boolean;
+}
+
+export interface RefreshTokenStore {
+  issueRefreshRecord(record: RefreshTokenRecord): Promise<void>;
+  consumeAndRotate(params: {
+    jti: string;
+    userId: string;
+    familyId: string;
+    nowSec?: number;
+    newJti: string;
+    newExpiresAtSec: number;
+  }): Promise<
+    | { ok: true; familyId: string; amr: readonly string[] }
+    | { ok: false; status: 401; reason: string; reuseDetected?: boolean; userId?: string }
+  >;
+  revokeFamily(familyId: string): Promise<void>;
+  revokeUserFamilies(userId: string): Promise<void>;
+}
+
+/**
+ * Atomic single-use refresh token store with token-family reuse detection.
+ */
+export class InMemoryRefreshTokenStore implements RefreshTokenStore {
+  private byJtiHash = new Map<string, RefreshTokenRecord>();
+  private revokedFamilies = new Set<string>();
+  private lock: Promise<unknown> = Promise.resolve();
+
+  private withLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.lock.then(fn);
+    this.lock = run.catch(() => undefined);
+    return run;
+  }
+
+  async issueRefreshRecord(record: RefreshTokenRecord): Promise<void> {
+    return this.withLock(async () => {
+      const keyHash = await sha256Hex(record.jti);
+      this.byJtiHash.set(keyHash, {
+        ...record,
+        jti: keyHash,
+        amr: [...record.amr],
+      });
+    });
+  }
+
+  async consumeAndRotate(params: {
+    jti: string;
+    userId: string;
+    familyId: string;
+    nowSec?: number;
+    newJti: string;
+    newExpiresAtSec: number;
+  }): Promise<
+    | { ok: true; familyId: string; amr: readonly string[] }
+    | { ok: false; status: 401; reason: string; reuseDetected?: boolean; userId?: string }
+  > {
+    return this.withLock(async () => {
+      const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
+      const keyHash = await sha256Hex(params.jti);
+      const record = this.byJtiHash.get(keyHash);
+
+      if (!record) {
+        return { ok: false, status: 401, reason: "Unknown or invalid refresh token." };
+      }
+
+      if (record.userId !== params.userId || record.familyId !== params.familyId) {
+        this.revokedFamilies.add(record.familyId);
+        return {
+          ok: false,
+          status: 401,
+          reason: "Refresh token binding mismatch.",
+        };
+      }
+
+      if (this.revokedFamilies.has(record.familyId) || record.revoked) {
+        return {
+          ok: false,
+          status: 401,
+          reason: "Refresh token family has been revoked.",
+        };
+      }
+
+      if (record.consumed) {
+        this.revokedFamilies.add(record.familyId);
+        for (const item of this.byJtiHash.values()) {
+          if (item.familyId === record.familyId) {
+            item.revoked = true;
+          }
+        }
+        return {
+          ok: false,
+          status: 401,
+          reason: "Refresh token reuse detected; session family revoked.",
+          reuseDetected: true,
+          userId: record.userId,
+        };
+      }
+
+      if (record.expiresAtSec <= nowSec) {
+        return { ok: false, status: 401, reason: "Refresh token has expired." };
+      }
+
+      record.consumed = true;
+      const newHash = await sha256Hex(params.newJti);
+      this.byJtiHash.set(newHash, {
+        jti: newHash,
+        familyId: record.familyId,
+        userId: record.userId,
+        tenantId: record.tenantId,
+        amr: [...record.amr],
+        expiresAtSec: params.newExpiresAtSec,
+        consumed: false,
+        revoked: false,
+      });
+
+      return { ok: true, familyId: record.familyId, amr: [...record.amr] };
+    });
+  }
+
+  async revokeFamily(familyId: string): Promise<void> {
+    return this.withLock(async () => {
+      this.revokedFamilies.add(familyId);
+      for (const item of this.byJtiHash.values()) {
+        if (item.familyId === familyId) {
+          item.revoked = true;
+        }
+      }
+    });
+  }
+
+  async revokeUserFamilies(userId: string): Promise<void> {
+    return this.withLock(async () => {
+      for (const item of this.byJtiHash.values()) {
+        if (item.userId === userId) {
+          item.revoked = true;
+          this.revokedFamilies.add(item.familyId);
+        }
+      }
+    });
+  }
+
+  hasRawKeyStored(rawJti: string): boolean {
+    return this.byJtiHash.has(rawJti);
+  }
+
+  clear(): void {
+    this.byJtiHash.clear();
+    this.revokedFamilies.clear();
+  }
+}
+
+export const defaultRefreshTokenStore = new InMemoryRefreshTokenStore();
+
 function authJsonResponse(
   body: Record<string, unknown>,
   status = 200,
-  extraHeaders?: Record<string, string>
+  extraHeaders?: Record<string, string>,
+  cookies?: readonly string[]
 ): Response {
   const res = new Response(JSON.stringify(body), {
     status,
@@ -331,6 +509,11 @@ function authJsonResponse(
       ...(extraHeaders ?? {}),
     },
   });
+  if (cookies) {
+    for (const cookie of cookies) {
+      res.headers.append("Set-Cookie", cookie);
+    }
+  }
   return applySecurityHeaders(res);
 }
 
@@ -356,31 +539,96 @@ const twoFactorVerifySchema = z.object({
 
 const recoveryConfirmSchema = z.object({
   challengeId: z.string().trim().min(1).max(128),
-  code: z.string().trim().regex(/^\d{6}$/, "Recovery code must be 6 digits."),
+  code: z
+    .string()
+    .trim()
+    .regex(/^[A-Za-z0-9_-]{32,128}$/, "Invalid recovery token format."),
   newPassword: z
     .string()
     .min(10, "New password must be at least 10 characters.")
     .max(128),
 });
 
+const refreshRequestSchema = z
+  .object({
+    refreshToken: z.string().trim().min(10).max(4096).optional(),
+  })
+  .strict();
+
 async function issueUserSession(
   user: UserAccountRecord,
   amr: readonly string[],
-  ttlSeconds = 900
-): Promise<{ token: string; cookieHeader: string }> {
-  const nowSec = Math.floor(Date.now() / 1000);
+  options: {
+    ttlSeconds?: number;
+    refreshTtlSeconds?: number;
+    familyId?: string;
+    refreshJti?: string;
+    refreshStore?: RefreshTokenStore;
+    nowSec?: number;
+  } = {}
+): Promise<{
+  token: string;
+  refreshToken: string;
+  csrfToken: string;
+  cookieHeader: string;
+  refreshCookieHeader: string;
+  csrfCookieHeader: string;
+}> {
+  const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
+  const ttlSeconds = options.ttlSeconds ?? 900;
+  const refreshTtlSeconds = options.refreshTtlSeconds ?? 7 * 24 * 3600;
+  const familyId = options.familyId ?? generateCsprngPrefixedId("fam", 16);
+  const refreshJti = options.refreshJti ?? generateOpaqueToken(32);
+  const csrfToken = await generateSignedCsrfToken(refreshTtlSeconds);
+
   const token = await signAdminSessionToken({
     sub: user.id,
     role: user.role,
+    purpose: "session",
     tenantId: user.tenantId,
     iat: nowSec,
+    nbf: nowSec,
     exp: nowSec + ttlSeconds,
-    jti: crypto.randomUUID(),
+    jti: generateOpaqueToken(32),
+    familyId,
     amr,
   });
+
+  const refreshToken = await signAdminSessionToken(
+    {
+      sub: user.id,
+      role: user.role,
+      purpose: "refresh",
+      tenantId: user.tenantId,
+      iat: nowSec,
+      nbf: nowSec,
+      exp: nowSec + refreshTtlSeconds,
+      jti: refreshJti,
+      familyId,
+      amr,
+    },
+    { purpose: "refresh" }
+  );
+
+  const refreshStore = options.refreshStore ?? defaultRefreshTokenStore;
+  await refreshStore.issueRefreshRecord({
+    jti: refreshJti,
+    familyId,
+    userId: user.id,
+    tenantId: user.tenantId,
+    amr,
+    expiresAtSec: nowSec + refreshTtlSeconds,
+    consumed: false,
+    revoked: false,
+  });
+
   return {
     token,
+    refreshToken,
+    csrfToken,
     cookieHeader: buildSessionCookieHeader(token, ttlSeconds),
+    refreshCookieHeader: buildRefreshCookieHeader(refreshToken, refreshTtlSeconds),
+    csrfCookieHeader: buildCsrfCookieHeader(csrfToken, refreshTtlSeconds),
   };
 }
 
@@ -394,6 +642,7 @@ export async function handleLoginPost(
   options: {
     userStore?: UserStore;
     challengeStore?: AtomicAuthChallengeStore;
+    refreshStore?: RefreshTokenStore;
     tenantId?: string;
     allowedDomains?: readonly string[];
     nowMs?: number;
@@ -413,6 +662,14 @@ export async function handleLoginPost(
     return authJsonResponse(
       { success: false, error: "Cross-origin requests are not allowed." },
       403
+    );
+  }
+
+  const refreshCsrfCheck = await verifyCsrfForCookieRequest(request);
+  if (!refreshCsrfCheck.ok) {
+    return authJsonResponse(
+      { success: false, error: refreshCsrfCheck.error },
+      refreshCsrfCheck.status
     );
   }
 
@@ -495,14 +752,19 @@ export async function handleLoginPost(
       nowMs,
     });
     const nowSec = Math.floor(nowMs / 1000);
-    const challengeToken = await signAdminSessionToken({
-      sub: user.id,
-      role: "mfa_pending",
-      tenantId: user.tenantId,
-      iat: nowSec,
-      exp: nowSec + 300,
-      jti: challenge.challengeId,
-    });
+    const challengeToken = await signAdminSessionToken(
+      {
+        sub: user.id,
+        role: "mfa_pending",
+        purpose: "mfa_pending",
+        tenantId: user.tenantId,
+        iat: nowSec,
+        nbf: nowSec,
+        exp: nowSec + 300,
+        jti: challenge.challengeId,
+      },
+      { purpose: "mfa_pending" }
+    );
 
     return authJsonResponse({
       success: true,
@@ -513,11 +775,15 @@ export async function handleLoginPost(
     });
   }
 
-  const session = await issueUserSession(user, ["pwd"]);
+  const session = await issueUserSession(user, ["pwd"], {
+    refreshStore: options.refreshStore,
+    nowSec: Math.floor(nowMs / 1000),
+  });
   return authJsonResponse(
     {
       success: true,
       requiresTwoFactor: false,
+      csrfToken: session.csrfToken,
       user: {
         id: user.id,
         email: user.email,
@@ -527,18 +793,22 @@ export async function handleLoginPost(
       },
     },
     200,
-    { "Set-Cookie": session.cookieHeader }
+    undefined,
+    [session.cookieHeader, session.refreshCookieHeader, session.csrfCookieHeader]
   );
 }
 
 /**
  * Logout handler (`POST /api/auth/logout`).
- * Revokes the current session `jti` on the server so replaying the token fails (401),
- * and clears the HttpOnly session cookie.
+ * Revokes the current session `jti` and refresh token family on the server so
+ * replaying tokens fails (401), and clears HttpOnly session + refresh cookies.
  */
 export async function handleLogoutPost(
   request: Request,
-  options: { allowedDomains?: readonly string[] } = {}
+  options: {
+    allowedDomains?: readonly string[];
+    refreshStore?: RefreshTokenStore;
+  } = {}
 ): Promise<Response> {
   if (request.method.toUpperCase() !== "POST") {
     return authJsonResponse({ success: false, error: "Method not allowed." }, 405, {
@@ -557,6 +827,14 @@ export async function handleLogoutPost(
     );
   }
 
+  const csrfCheck = await verifyCsrfForCookieRequest(request);
+  if (!csrfCheck.ok) {
+    return authJsonResponse(
+      { success: false, error: csrfCheck.error },
+      csrfCheck.status
+    );
+  }
+
   const auth = await authenticateSessionRequest(request.headers);
   if (!auth.authenticated || !auth.authorized) {
     return authJsonResponse(
@@ -569,10 +847,227 @@ export async function handleLogoutPost(
     revokeSessionById(auth.principal.jti, auth.principal.exp);
   }
 
+  const refreshStore = options.refreshStore ?? defaultRefreshTokenStore;
+  if (auth.principal.familyId) {
+    await refreshStore.revokeFamily(auth.principal.familyId);
+  }
+
+  const rawRefreshCookie = extractCookieValue(
+    request.headers.get("cookie"),
+    REFRESH_TOKEN_COOKIE
+  );
+  if (rawRefreshCookie) {
+    const refreshCheck = await verifySessionToken(rawRefreshCookie, {
+      expectedPurpose: "refresh",
+    });
+    if (
+      refreshCheck.authenticated &&
+      refreshCheck.authorized &&
+      refreshCheck.principal.familyId
+    ) {
+      await refreshStore.revokeFamily(refreshCheck.principal.familyId);
+    }
+  }
+
   return authJsonResponse(
     { success: true },
     200,
-    { "Set-Cookie": buildLogoutCookieHeader() }
+    undefined,
+    [
+      buildLogoutCookieHeader(),
+      buildClearRefreshCookieHeader(),
+      buildClearCsrfCookieHeader(),
+    ]
+  );
+}
+
+/**
+ * Refresh token rotation endpoint (`POST /api/auth/refresh`).
+ * Enforces refresh JWT purpose, issuer, audience, algorithm allowlist,
+ * atomic single-use rotation, and automatic token-family revocation on reuse.
+ */
+export async function handleRefreshPost(
+  request: Request,
+  options: {
+    userStore?: UserStore;
+    refreshStore?: RefreshTokenStore;
+    allowedDomains?: readonly string[];
+    nowMs?: number;
+  } = {}
+): Promise<Response> {
+  if (request.method.toUpperCase() !== "POST") {
+    return authJsonResponse({ success: false, error: "Method not allowed." }, 405, {
+      Allow: "POST",
+    });
+  }
+
+  const allowedDomains = options.allowedDomains ?? [
+    "powerdigitizing.com",
+    "*.powerdigitizing.com",
+  ];
+  if (!isTrustedRequestOrigin(request.headers, allowedDomains)) {
+    return authJsonResponse(
+      { success: false, error: "Cross-origin requests are not allowed." },
+      403
+    );
+  }
+
+  const refreshCsrfCheck = await verifyCsrfForCookieRequest(request);
+  if (!refreshCsrfCheck.ok) {
+    return authJsonResponse(
+      { success: false, error: refreshCsrfCheck.error },
+      refreshCsrfCheck.status
+    );
+  }
+
+  const clientIp = extractClientIp(request.headers);
+  const rate = checkRateLimit(`refresh:${clientIp}`, 30, 60_000);
+  if (!rate.allowed) {
+    return authJsonResponse(
+      { success: false, error: "Too many token refresh attempts." },
+      429,
+      { "Retry-After": String(rate.retryAfterSeconds) }
+    );
+  }
+
+  const cookieRefresh = extractCookieValue(
+    request.headers.get("cookie"),
+    REFRESH_TOKEN_COOKIE
+  );
+  let bodyRefresh = "";
+  const contentType = request.headers.get("content-type") ?? "";
+  if (contentType.includes("application/json")) {
+    const rawBody = await request.json().catch(() => null);
+    const parsed = refreshRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return authJsonResponse(
+        { success: false, error: "Invalid refresh request payload." },
+        400
+      );
+    }
+    bodyRefresh = parsed.data.refreshToken ?? "";
+  }
+
+  const presentedToken = cookieRefresh || bodyRefresh;
+  if (!presentedToken) {
+    return authJsonResponse(
+      { success: false, error: "Refresh token is required." },
+      401
+    );
+  }
+
+  const nowSec = Math.floor((options.nowMs ?? Date.now()) / 1000);
+  const verified = await verifySessionToken(presentedToken, {
+    expectedPurpose: "refresh",
+    nowSec,
+  });
+  if (!verified.authenticated || !verified.authorized) {
+    return authJsonResponse(
+      { success: false, error: verified.reason },
+      verified.status,
+      undefined,
+      [buildLogoutCookieHeader(), buildClearRefreshCookieHeader()]
+    );
+  }
+
+  const { sub: userId, jti, familyId } = verified.principal;
+  if (!jti || !familyId) {
+    return authJsonResponse(
+      { success: false, error: "Refresh token missing required rotation bindings." },
+      401
+    );
+  }
+
+  const refreshStore = options.refreshStore ?? defaultRefreshTokenStore;
+  const userStore = options.userStore ?? defaultUserStore;
+  const newRefreshJti = generateOpaqueToken(32);
+  const refreshTtlSeconds = 7 * 24 * 3600;
+
+  const rotated = await refreshStore.consumeAndRotate({
+    jti,
+    userId,
+    familyId,
+    nowSec,
+    newJti: newRefreshJti,
+    newExpiresAtSec: nowSec + refreshTtlSeconds,
+  });
+
+  if (!rotated.ok) {
+    if (rotated.reuseDetected && rotated.userId) {
+      revokeAllUserSessions(rotated.userId, nowSec);
+    }
+    return authJsonResponse(
+      { success: false, error: rotated.reason },
+      rotated.status,
+      undefined,
+      [buildLogoutCookieHeader(), buildClearRefreshCookieHeader()]
+    );
+  }
+
+  const user = await userStore.getUserById(userId);
+  if (!user || user.status !== "active") {
+    await refreshStore.revokeFamily(familyId);
+    revokeAllUserSessions(userId, nowSec);
+    return authJsonResponse(
+      { success: false, error: "Account unavailable." },
+      403,
+      undefined,
+      [buildLogoutCookieHeader(), buildClearRefreshCookieHeader()]
+    );
+  }
+
+  const accessTtlSeconds = 900;
+  const newAccessToken = await signAdminSessionToken({
+    sub: user.id,
+    role: user.role,
+    purpose: "session",
+    tenantId: user.tenantId,
+    iat: nowSec,
+    nbf: nowSec,
+    exp: nowSec + accessTtlSeconds,
+    jti: generateOpaqueToken(32),
+    familyId,
+    amr: rotated.amr,
+  });
+
+  const newRefreshToken = await signAdminSessionToken(
+    {
+      sub: user.id,
+      role: user.role,
+      purpose: "refresh",
+      tenantId: user.tenantId,
+      iat: nowSec,
+      nbf: nowSec,
+      exp: nowSec + refreshTtlSeconds,
+      jti: newRefreshJti,
+      familyId,
+      amr: rotated.amr,
+    },
+    { purpose: "refresh" }
+  );
+
+  const newCsrfToken = await generateSignedCsrfToken(refreshTtlSeconds);
+
+  return authJsonResponse(
+    {
+      success: true,
+      rotated: true,
+      csrfToken: newCsrfToken,
+      user: {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        role: user.role,
+        tenantId: user.tenantId,
+      },
+    },
+    200,
+    undefined,
+    [
+      buildSessionCookieHeader(newAccessToken, accessTtlSeconds),
+      buildRefreshCookieHeader(newRefreshToken, refreshTtlSeconds),
+      buildCsrfCookieHeader(newCsrfToken, refreshTtlSeconds),
+    ]
   );
 }
 
@@ -605,6 +1100,14 @@ export async function handleOtpRequestPost(
     return authJsonResponse(
       { success: false, error: "Cross-origin requests are not allowed." },
       403
+    );
+  }
+
+  const refreshCsrfCheck = await verifyCsrfForCookieRequest(request);
+  if (!refreshCsrfCheck.ok) {
+    return authJsonResponse(
+      { success: false, error: refreshCsrfCheck.error },
+      refreshCsrfCheck.status
     );
   }
 
@@ -722,6 +1225,7 @@ export async function handleTwoFactorVerifyPost(
   options: {
     userStore?: UserStore;
     challengeStore?: AtomicAuthChallengeStore;
+    refreshStore?: RefreshTokenStore;
     allowedDomains?: readonly string[];
     nowMs?: number;
   } = {}
@@ -752,7 +1256,10 @@ export async function handleTwoFactorVerifyPost(
     );
   }
 
-  const tokenCheck = await verifySessionToken(parsed.data.challengeToken);
+  const tokenCheck = await verifySessionToken(parsed.data.challengeToken, {
+    expectedPurpose: "mfa_pending",
+    nowSec: options.nowMs !== undefined ? Math.floor(options.nowMs / 1000) : undefined,
+  });
   if (!tokenCheck.authenticated || !tokenCheck.authorized) {
     return authJsonResponse(
       { success: false, error: tokenCheck.reason },
@@ -798,10 +1305,14 @@ export async function handleTwoFactorVerifyPost(
   // Revoke the temporary challenge token ID against replay
   revokeSessionById(parsed.data.challengeId, tokenCheck.principal.exp);
 
-  const session = await issueUserSession(user, ["pwd", "mfa"]);
+  const session = await issueUserSession(user, ["pwd", "mfa"], {
+    refreshStore: options.refreshStore,
+    nowSec: options.nowMs !== undefined ? Math.floor(options.nowMs / 1000) : undefined,
+  });
   return authJsonResponse(
     {
       success: true,
+      csrfToken: session.csrfToken,
       user: {
         id: user.id,
         email: user.email,
@@ -811,7 +1322,8 @@ export async function handleTwoFactorVerifyPost(
       },
     },
     200,
-    { "Set-Cookie": session.cookieHeader }
+    undefined,
+    [session.cookieHeader, session.refreshCookieHeader, session.csrfCookieHeader]
   );
 }
 
@@ -848,6 +1360,14 @@ export async function handleRecoveryRequestPost(
     return authJsonResponse(
       { success: false, error: "Cross-origin requests are not allowed." },
       403
+    );
+  }
+
+  const refreshCsrfCheck = await verifyCsrfForCookieRequest(request);
+  if (!refreshCsrfCheck.ok) {
+    return authJsonResponse(
+      { success: false, error: refreshCsrfCheck.error },
+      refreshCsrfCheck.status
     );
   }
 
@@ -904,6 +1424,7 @@ export async function handleRecoveryConfirmPost(
   options: {
     userStore?: UserStore;
     challengeStore?: AtomicAuthChallengeStore;
+    refreshStore?: RefreshTokenStore;
     allowedDomains?: readonly string[];
     nowMs?: number;
   } = {}
@@ -972,12 +1493,19 @@ export async function handleRecoveryConfirmPost(
 
   await challengeStore.clearLoginFailures(`${user.tenantId}:${user.email}`);
 
-  // Revoke all previously issued sessions so stolen pre-recovery tokens cannot be replayed
+  // Revoke all previously issued sessions and refresh families so stolen pre-recovery tokens cannot be replayed
+  const refreshStore = options.refreshStore ?? defaultRefreshTokenStore;
   revokeAllUserSessions(user.id, Math.floor(nowMs / 1000));
+  await refreshStore.revokeUserFamilies(user.id);
 
   return authJsonResponse(
     { success: true, passwordReset: true },
     200,
-    { "Set-Cookie": buildLogoutCookieHeader() }
+    undefined,
+    [
+      buildLogoutCookieHeader(),
+      buildClearRefreshCookieHeader(),
+      buildClearCsrfCookieHeader(),
+    ]
   );
 }

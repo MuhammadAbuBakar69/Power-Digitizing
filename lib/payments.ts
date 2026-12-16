@@ -3,11 +3,18 @@ import {
   applySecurityHeaders,
   authenticateSessionRequest,
   authorizeObjectAccess,
-  checkRateLimit,
   extractClientIp,
   isTrustedRequestOrigin,
   validateResourceId,
 } from "./access-control";
+import {
+  DEFAULT_EXTERNAL_FETCH_TIMEOUT_MS,
+  MAX_JSON_BODY_BYTES,
+  checkDistributedRateLimit,
+  readBoundedBodyBytes,
+  readBoundedJsonBody,
+} from "./request-guards";
+import { verifyCsrfForCookieRequest } from "./csrf";
 
 export type PaymentStatus = "unpaid" | "pending" | "paid" | "failed" | "refunded";
 export type FulfillmentStatus = "unfulfilled" | "fulfilled";
@@ -270,6 +277,7 @@ export async function fetchProviderTransaction(
       headers: {
         Authorization: `Bearer ${apiKey}`,
       },
+      signal: AbortSignal.timeout(DEFAULT_EXTERNAL_FETCH_TIMEOUT_MS),
     });
 
     if (!res.ok) {
@@ -541,7 +549,14 @@ export async function handlePaymentWebhookPost(
     );
   }
 
-  const rawBody = await request.text();
+  const boundedRaw = await readBoundedBodyBytes(request, MAX_JSON_BODY_BYTES);
+  if (!boundedRaw.ok) {
+    return paymentJsonResponse(
+      { success: false, error: boundedRaw.error },
+      boundedRaw.status
+    );
+  }
+  const rawBody = new TextDecoder().decode(boundedRaw.bytes);
   const sigHeader =
     request.headers.get("stripe-signature") ??
     request.headers.get("x-webhook-signature");
@@ -660,8 +675,13 @@ export async function handlePaymentVerifyPost(
     );
   }
 
+  const csrfCheck = await verifyCsrfForCookieRequest(request);
+  if (!csrfCheck.ok) {
+    return paymentJsonResponse({ success: false, error: csrfCheck.error }, csrfCheck.status);
+  }
+
   const clientIp = extractClientIp(request.headers);
-  const rate = checkRateLimit(`payverify:${clientIp}`, 20, 60_000);
+  const rate = await checkDistributedRateLimit(`payverify:${clientIp}`, 20, 60_000);
   if (!rate.allowed) {
     return paymentJsonResponse(
       { success: false, error: "Too many verification requests." },
@@ -678,8 +698,14 @@ export async function handlePaymentVerifyPost(
     );
   }
 
-  const rawBody = await request.json().catch(() => null);
-  const parsed = verifyRequestSchema.safeParse(rawBody);
+  const bodyRead = await readBoundedJsonBody(request, MAX_JSON_BODY_BYTES);
+  if (!bodyRead.ok) {
+    return paymentJsonResponse(
+      { success: false, error: bodyRead.error },
+      bodyRead.status
+    );
+  }
+  const parsed = verifyRequestSchema.safeParse(bodyRead.data);
   if (!parsed.success) {
     return paymentJsonResponse(
       {

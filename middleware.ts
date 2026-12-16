@@ -4,18 +4,50 @@ import {
   authenticateAdminRequest,
   authenticateSessionRequest,
   evaluateRouteAccess,
+  extractClientIp,
   resolveRequestHost,
 } from "./lib/access-control";
+import {
+  MAX_URL_LENGTH,
+  checkDistributedRateLimit,
+} from "./lib/request-guards";
 
 /**
  * Enforces deny-by-default access control on API and privileged routes,
- * sanitizes tenant host headers to prevent spoofing, and attaches security headers.
+ * trusted proxy IP/host sanitization, URI length caps, and edge rate limits.
  */
 export async function middleware(req: NextRequest) {
+  if (req.url.length > MAX_URL_LENGTH) {
+    const res = NextResponse.json(
+      { success: false, error: "Request URI exceeds maximum allowed length." },
+      { status: 414 }
+    );
+    return applySecurityHeaders(res, { isApi: true });
+  }
+
   const decision = evaluateRouteAccess(req.nextUrl.pathname, req.method);
 
   const isApiPath =
     req.nextUrl.pathname.startsWith("/api/") || req.nextUrl.pathname === "/api";
+
+  if (isApiPath) {
+    const clientIp = extractClientIp(req.headers);
+    const edgeRate = await checkDistributedRateLimit(
+      `edge-api:${clientIp}`,
+      120,
+      60_000
+    );
+    if (!edgeRate.allowed) {
+      const res = NextResponse.json(
+        { success: false, error: "Rate limit exceeded." },
+        {
+          status: 429,
+          headers: { "Retry-After": String(edgeRate.retryAfterSeconds) },
+        }
+      );
+      return applySecurityHeaders(res, { isApi: true });
+    }
+  }
 
   if (decision.action === "method_not_allowed") {
     const res = NextResponse.json(
@@ -54,9 +86,12 @@ export async function middleware(req: NextRequest) {
     }
   }
 
-  // Strip any client-supplied x-tenant-host before setting the verified host
+  // Strip untrusted client/internal proxy override headers before forwarding
   const headers = new Headers(req.headers);
   headers.delete("x-tenant-host");
+  headers.delete("x-middleware-subrequest");
+  headers.delete("x-service-account");
+  headers.delete("x-admin-tenant");
   const safeHost = resolveRequestHost(req.headers);
   if (safeHost) {
     headers.set("x-tenant-host", safeHost);

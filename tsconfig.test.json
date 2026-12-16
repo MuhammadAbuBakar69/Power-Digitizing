@@ -24,6 +24,8 @@
     "lib/ai-guard.ts",
     "lib/env.ts",
     "lib/query-security.ts",
+    "lib/request-guards.ts",
+    "lib/crypto-random.ts",
     "tests/**/*.ts"
   ]
 }

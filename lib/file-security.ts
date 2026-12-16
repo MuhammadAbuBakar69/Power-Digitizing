@@ -2,11 +2,18 @@ import {
   applySecurityHeaders,
   authenticateSessionRequest,
   authorizeObjectAccess,
-  checkRateLimit,
   extractClientIp,
   isTrustedRequestOrigin,
   validateResourceId,
 } from "./access-control";
+import {
+  MAX_UPLOAD_BODY_BYTES,
+  checkDistributedRateLimit,
+  readBoundedFormData,
+  uploadConcurrencyLimiter,
+} from "./request-guards";
+import { generateCsprngPrefixedId } from "./crypto-random";
+import { verifyCsrfForCookieRequest } from "./csrf";
 
 export const MAX_ARTWORK_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
 export const ALLOWED_ARTWORK_EXTENSIONS = new Set([
@@ -464,8 +471,13 @@ export async function handleFileUploadPost(
     );
   }
 
+  const csrfCheck = await verifyCsrfForCookieRequest(request);
+  if (!csrfCheck.ok) {
+    return fileJsonResponse({ success: false, error: csrfCheck.error }, csrfCheck.status);
+  }
+
   const clientIp = extractClientIp(request.headers);
-  const rate = checkRateLimit(`upload:${clientIp}`, 15, 60_000);
+  const rate = await checkDistributedRateLimit(`upload:${clientIp}`, 15, 60_000);
   if (!rate.allowed) {
     return fileJsonResponse(
       { success: false, error: "Too many upload requests." },
@@ -482,13 +494,24 @@ export async function handleFileUploadPost(
     );
   }
 
-  const formData = await request.formData().catch(() => null);
-  if (!formData) {
+  const releaseSlot = uploadConcurrencyLimiter.tryAcquire();
+  if (!releaseSlot) {
     return fileJsonResponse(
-      { success: false, error: "Invalid multipart form payload." },
-      400
+      { success: false, error: "Upload workers are busy. Please retry shortly." },
+      503,
+      { "Retry-After": "2" }
     );
   }
+
+  try {
+    const formRead = await readBoundedFormData(request, MAX_UPLOAD_BODY_BYTES);
+    if (!formRead.ok) {
+      return fileJsonResponse(
+        { success: false, error: formRead.error },
+        formRead.status
+      );
+    }
+    const formData = formRead.formData;
 
   const rawFile = formData.get("file");
   if (!rawFile || typeof rawFile !== "object" || !("arrayBuffer" in rawFile)) {
@@ -508,7 +531,7 @@ export async function handleFileUploadPost(
     );
   }
 
-  const fileId = `fil_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+  const fileId = generateCsprngPrefixedId("fil", 16);
   const tenantId = auth.principal.tenantId ?? "powerdigitizing";
   // Isolated non-executable storage path outside any webroot
   const storageKey = `isolated-uploads/${tenantId}/${fileId}.${validated.file.extension}`;
@@ -545,6 +568,9 @@ export async function handleFileUploadPost(
     },
     201
   );
+  } finally {
+    releaseSlot();
+  }
 }
 
 /**

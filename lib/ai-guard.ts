@@ -3,7 +3,6 @@ import {
   applySecurityHeaders,
   authenticateSessionRequest,
   authorizeObjectAccess,
-  checkRateLimit,
   extractClientIp,
   isTrustedRequestOrigin,
   signAdminSessionToken,
@@ -15,6 +14,16 @@ import { PRICING_CATALOG } from "./pricing";
 import { defaultOrderStore, type OrderStore } from "./payments";
 import { hasPermission, type Permission } from "./users";
 import { findUnsafeQueryKeys, safeRecordLookup } from "./query-security";
+import { verifyCsrfForCookieRequest } from "./csrf";
+import { generateCsprngHex, generateCsprngPrefixedId } from "./crypto-random";
+import {
+  MAX_AI_BODY_BYTES,
+  OperationTimeoutError,
+  aiConcurrencyLimiter,
+  checkDistributedRateLimit,
+  readBoundedJsonBody,
+  runWithTimeout,
+} from "./request-guards";
 
 export type AiToolName =
   | "lookup_catalog_pricing"
@@ -122,7 +131,7 @@ export function buildSafePromptEnvelope(params: {
   retrievedDocs?: readonly RetrievedDocumentInput[];
   principal: Pick<AdminTokenPayload, "sub" | "role" | "tenantId">;
 }): SafePromptEnvelope {
-  const nonce = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+  const nonce = generateCsprngHex(16);
   const docs = params.retrievedDocs ?? [];
 
   let injectionDetectedInDocs = false;
@@ -251,7 +260,7 @@ async function hashCanonicalArgs(
     .join("");
 }
 
-const consumedConfirmations = new Set<string>();
+const consumedConfirmations = new Map<string, number>();
 
 export function resetConsumedAiConfirmations(): void {
   consumedConfirmations.clear();
@@ -264,12 +273,13 @@ export async function issueActionConfirmationToken(params: {
   ttlSeconds?: number;
 }): Promise<{ confirmId: string; confirmToken: string }> {
   const nowSec = Math.floor(Date.now() / 1000);
-  const confirmId = `cfm_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+  const confirmId = generateCsprngPrefixedId("cfm", 16);
   const argsHash = await hashCanonicalArgs(params.toolName, params.args);
 
   const confirmToken = await signAdminSessionToken({
     sub: params.principal.sub,
     role: "ai_confirm",
+    purpose: "ai_confirm",
     tenantId: params.principal.tenantId,
     iat: nowSec,
     exp: nowSec + (params.ttlSeconds ?? 300),
@@ -285,9 +295,15 @@ async function verifyAndConsumeActionConfirmation(params: {
   args: Record<string, unknown>;
   confirmToken: string;
 }): Promise<{ ok: true } | { ok: false; status: 401 | 403 | 409; error: string }> {
-  const verified = await verifySessionToken(params.confirmToken);
+  const verified = await verifySessionToken(params.confirmToken, {
+    expectedPurpose: "ai_confirm",
+  });
   if (!verified.authenticated || !verified.authorized) {
-    return { ok: false, status: 401, error: verified.reason };
+    return {
+      ok: false,
+      status: verified.status,
+      error: verified.reason,
+    };
   }
 
   if (
@@ -312,6 +328,10 @@ async function verifyAndConsumeActionConfirmation(params: {
   }
 
   const confirmId = parts[0];
+  const nowSec = Math.floor(Date.now() / 1000);
+  for (const [id, exp] of consumedConfirmations.entries()) {
+    if (exp <= nowSec) consumedConfirmations.delete(id);
+  }
   if (consumedConfirmations.has(confirmId)) {
     return {
       ok: false,
@@ -320,7 +340,7 @@ async function verifyAndConsumeActionConfirmation(params: {
     };
   }
 
-  consumedConfirmations.add(confirmId);
+  consumedConfirmations.set(confirmId, verified.principal.exp);
   return { ok: true };
 }
 
@@ -660,8 +680,13 @@ export async function handleAiAssistantPost(
     );
   }
 
+  const csrfCheck = await verifyCsrfForCookieRequest(request);
+  if (!csrfCheck.ok) {
+    return aiJsonResponse({ success: false, error: csrfCheck.error }, csrfCheck.status);
+  }
+
   const clientIp = extractClientIp(request.headers);
-  const rate = checkRateLimit(`ai:${clientIp}`, 20, 60_000);
+  const rate = await checkDistributedRateLimit(`ai:${clientIp}`, 20, 60_000);
   if (!rate.allowed) {
     return aiJsonResponse(
       { success: false, error: "Too many assistant requests." },
@@ -678,13 +703,24 @@ export async function handleAiAssistantPost(
     );
   }
 
-  const rawBody = await request.json().catch(() => null);
-  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+  const releaseSlot = aiConcurrencyLimiter.tryAcquire();
+  if (!releaseSlot) {
     return aiJsonResponse(
-      { success: false, error: "Invalid JSON payload." },
-      400
+      { success: false, error: "Assistant workers are busy. Please retry shortly." },
+      503,
+      { "Retry-After": "2" }
     );
   }
+
+  try {
+    const bodyRead = await readBoundedJsonBody(request, MAX_AI_BODY_BYTES);
+    if (!bodyRead.ok) {
+      return aiJsonResponse(
+        { success: false, error: bodyRead.error },
+        bodyRead.status
+      );
+    }
+    const rawBody = bodyRead.data;
 
   for (const key of Object.keys(rawBody)) {
     if (FORBIDDEN_AI_OVERRIDE_KEYS.has(key.trim().toLowerCase())) {
@@ -720,7 +756,19 @@ export async function handleAiAssistantPost(
   });
 
   const generator = options.generateOutput ?? defaultDeterministicResponder;
-  const rawModelOut = await generator(envelope);
+  let rawModelOut: unknown;
+  try {
+    rawModelOut = await runWithTimeout(
+      () => generator(envelope),
+      10_000,
+      "AI assistant generation"
+    );
+  } catch (err) {
+    if (err instanceof OperationTimeoutError) {
+      return aiJsonResponse({ success: false, error: err.message }, 504);
+    }
+    throw err;
+  }
 
   const validated = parseAndValidateAiOutput(rawModelOut);
   if (!validated.ok) {
@@ -752,4 +800,7 @@ export async function handleAiAssistantPost(
       injectionDetectedInUser: envelope.injectionDetectedInUser,
     },
   });
+  } finally {
+    releaseSlot();
+  }
 }

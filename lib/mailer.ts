@@ -4,6 +4,7 @@ import {
   escapeHtmlText,
   sanitizeHref,
 } from "./xss";
+import { DEFAULT_EXTERNAL_FETCH_TIMEOUT_MS } from "./request-guards";
 
 export const RESEND_API_URL = "https://api.resend.com/emails";
 
@@ -99,6 +100,7 @@ export async function sendResendEmail(params: {
         "Content-Type": "application/json",
         "User-Agent": "PowerDigitizing-Mailer/2.0",
       },
+      signal: AbortSignal.timeout(DEFAULT_EXTERNAL_FETCH_TIMEOUT_MS),
       body: JSON.stringify({
         from: params.from,
         to: params.to,

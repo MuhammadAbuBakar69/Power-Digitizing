@@ -3,12 +3,17 @@ import {
   applySecurityHeaders,
   authenticateSessionRequest,
   authorizeObjectAccess,
-  checkRateLimit,
   extractClientIp,
   isTrustedRequestOrigin,
   validateResourceId,
   type AdminTokenPayload,
 } from "./access-control";
+import {
+  MAX_JSON_BODY_BYTES,
+  checkDistributedRateLimit,
+  readBoundedJsonBody,
+} from "./request-guards";
+import { verifyCsrfForCookieRequest } from "./csrf";
 
 export interface CouponRecord {
   code: string;
@@ -791,8 +796,13 @@ export async function handleRedeemPost(
     );
   }
 
+  const csrfCheck = await verifyCsrfForCookieRequest(request);
+  if (!csrfCheck.ok) {
+    return redemptionJsonResponse({ success: false, error: csrfCheck.error }, csrfCheck.status);
+  }
+
   const clientIp = extractClientIp(request.headers);
-  const rate = checkRateLimit(`redeem:${clientIp}`, 20, 60_000);
+  const rate = await checkDistributedRateLimit(`redeem:${clientIp}`, 20, 60_000);
   if (!rate.allowed) {
     return redemptionJsonResponse(
       { success: false, error: "Too many redemption requests." },
@@ -809,13 +819,14 @@ export async function handleRedeemPost(
     );
   }
 
-  const rawBody = await request.json().catch(() => null);
-  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+  const bodyRead = await readBoundedJsonBody(request, MAX_JSON_BODY_BYTES);
+  if (!bodyRead.ok) {
     return redemptionJsonResponse(
-      { success: false, error: "Invalid JSON payload." },
-      400
+      { success: false, error: bodyRead.error },
+      bodyRead.status
     );
   }
+  const rawBody = bodyRead.data;
 
   // Reject client-supplied discount/balance/ownership overrides
   for (const forbidden of [

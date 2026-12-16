@@ -113,9 +113,9 @@ describe("Server-side authentication & authorization", () => {
       role: "admin",
       exp: Math.floor(Date.now() / 1000) + 300,
     });
-    const [body, sig] = token.split(".");
+    const [header, body, sig] = token.split(".");
     const tamperedSig = sig.slice(0, -2) + (sig.endsWith("aa") ? "bb" : "aa");
-    const result = await verifyAdminSessionToken(`${body}.${tamperedSig}`);
+    const result = await verifyAdminSessionToken(`${header}.${body}.${tamperedSig}`);
     assert.equal(result.authenticated, false);
     assert.equal(result.authorized, false);
     if (!result.authorized) {

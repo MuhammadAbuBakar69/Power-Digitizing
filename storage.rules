@@ -2,23 +2,32 @@ rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
     function isSignedIn() {
-      return request.auth != null && request.auth.uid != null;
+      return request.auth != null
+        && request.auth.uid is string
+        && request.auth.uid.size() > 0;
     }
 
     function matchesTenant(tenantId) {
       return isSignedIn()
+        && tenantId is string
+        && tenantId.size() > 0
         && request.auth.token.tenantId is string
+        && request.auth.token.tenantId.size() > 0
         && request.auth.token.tenantId == tenantId;
     }
 
-    // Isolated non-executable upload prefix scoped by tenantId and userId
+    // Isolated non-executable upload prefix scoped by tenantId and userId.
+    // Object listing and in-place overwrites/deletions are disabled to protect artifacts.
     match /isolated-uploads/{tenantId}/{userId}/{fileName} {
-      allow read: if matchesTenant(tenantId) && request.auth.uid == userId;
-      allow write: if matchesTenant(tenantId)
+      allow get: if matchesTenant(tenantId) && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if matchesTenant(tenantId)
         && request.auth.uid == userId
+        && fileName.matches('^[a-zA-Z0-9_-]{1,64}\\.(png|jpg|jpeg|webp|pdf|ai|eps)$')
         && request.resource.size > 0
         && request.resource.size <= 10 * 1024 * 1024
         && request.resource.contentType.matches('^(application/pdf|application/postscript|image/(png|jpeg|webp))$');
+      allow update, delete: if false;
     }
 
     // Deny-by-default for all other storage paths

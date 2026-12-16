@@ -2,11 +2,16 @@ import { z } from "zod";
 import {
   applySecurityHeaders,
   authenticateAdminRequest,
-  checkRateLimit,
   extractClientIp,
   isTrustedRequestOrigin,
 } from "./access-control";
 import { findUnsafeQueryKeys, safeRecordLookup } from "./query-security";
+import {
+  MAX_JSON_BODY_BYTES,
+  checkDistributedRateLimit,
+  readBoundedJsonBody,
+} from "./request-guards";
+import { verifyCsrfForCookieRequest } from "./csrf";
 
 export interface CatalogProduct {
   sku: string;
@@ -490,8 +495,13 @@ export async function handleCheckoutPost(
     );
   }
 
+  const csrfCheck = await verifyCsrfForCookieRequest(request);
+  if (!csrfCheck.ok) {
+    return pricingJsonResponse({ success: false, error: csrfCheck.error }, csrfCheck.status);
+  }
+
   const clientIp = extractClientIp(request.headers);
-  const rate = checkRateLimit(`checkout:${clientIp}`, 20, 60_000);
+  const rate = await checkDistributedRateLimit(`checkout:${clientIp}`, 20, 60_000);
   if (!rate.allowed) {
     return pricingJsonResponse(
       { success: false, error: "Too many checkout requests." },
@@ -500,13 +510,14 @@ export async function handleCheckoutPost(
     );
   }
 
-  const rawBody = await request.json().catch(() => null);
-  if (!rawBody) {
+  const bodyRead = await readBoundedJsonBody(request, MAX_JSON_BODY_BYTES);
+  if (!bodyRead.ok) {
     return pricingJsonResponse(
-      { success: false, error: "Invalid JSON request body." },
-      400
+      { success: false, error: bodyRead.error },
+      bodyRead.status
     );
   }
+  const rawBody = bodyRead.data;
 
   // Only verified admins may pass manualDiscountCents
   const auth = await authenticateAdminRequest(request.headers);

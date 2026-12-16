@@ -5,7 +5,6 @@ import {
   applySecurityHeaders,
   authenticateAdminRequest,
   authorizeUserScope,
-  checkRateLimit,
   extractClientIp,
   findForbiddenResourceFields,
   isTrustedRequestOrigin,
@@ -29,6 +28,14 @@ import {
   findUnsafeQueryKeys,
   parseStrictQueryParams,
 } from "./query-security";
+import {
+  MAX_JSON_BODY_BYTES,
+  MAX_UPLOAD_BODY_BYTES,
+  checkDistributedRateLimit,
+  readBoundedFormData,
+  readBoundedJsonBody,
+  uploadConcurrencyLimiter,
+} from "./request-guards";
 
 export interface BrandContext {
   brandName: string;
@@ -101,11 +108,11 @@ function jsonResponse(
   return applySecurityHeaders(res);
 }
 
-function guardPublicSubmission(
+async function guardPublicSubmission(
   request: Request,
   scope: "contact" | "quote",
   allowedDomains: readonly string[]
-): Response | null {
+): Promise<Response | null> {
   if (request.method.toUpperCase() !== "POST") {
     return jsonResponse(
       { success: false, error: "Method not allowed." },
@@ -121,8 +128,21 @@ function guardPublicSubmission(
     );
   }
 
+  // Block simple-CORS HTML <form> submissions targeting JSON endpoints
+  const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
+  if (
+    scope === "contact" &&
+    (contentType.includes("text/plain") ||
+      contentType.includes("application/x-www-form-urlencoded"))
+  ) {
+    return jsonResponse(
+      { success: false, error: "Unsupported Content-Type for contact submission." },
+      415
+    );
+  }
+
   const clientIp = extractClientIp(request.headers);
-  const rate = checkRateLimit(`${scope}:${clientIp}`, 10, 60_000);
+  const rate = await checkDistributedRateLimit(`${scope}:${clientIp}`, 10, 60_000);
   if (!rate.allowed) {
     return jsonResponse(
       {
@@ -141,17 +161,18 @@ export async function handleContactPost(
   request: Request,
   brand: BrandContext = DEFAULT_BRAND_CONTEXT
 ): Promise<Response> {
-  const blocked = guardPublicSubmission(request, "contact", brand.allowedDomains);
+  const blocked = await guardPublicSubmission(request, "contact", brand.allowedDomains);
   if (blocked) return blocked;
 
   try {
-    const rawBody = await request.json().catch(() => null);
-    if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+    const bodyRead = await readBoundedJsonBody(request, MAX_JSON_BODY_BYTES);
+    if (!bodyRead.ok) {
       return jsonResponse(
-        { success: false, error: "Invalid JSON request body." },
-        400
+        { success: false, error: bodyRead.error },
+        bodyRead.status
       );
     }
+    const rawBody = bodyRead.data;
 
     const forbidden = findForbiddenResourceFields(Object.keys(rawBody));
     if (forbidden.length > 0) {
@@ -322,17 +343,27 @@ export async function handleQuotePost(
   request: Request,
   brand: BrandContext = DEFAULT_BRAND_CONTEXT
 ): Promise<Response> {
-  const blocked = guardPublicSubmission(request, "quote", brand.allowedDomains);
+  const blocked = await guardPublicSubmission(request, "quote", brand.allowedDomains);
   if (blocked) return blocked;
 
+  const releaseSlot = uploadConcurrencyLimiter.tryAcquire();
+  if (!releaseSlot) {
+    return jsonResponse(
+      { success: false, error: "Quote intake workers are busy. Please retry shortly." },
+      503,
+      { "Retry-After": "2" }
+    );
+  }
+
   try {
-    const formData = await request.formData().catch(() => null);
-    if (!formData) {
+    const formRead = await readBoundedFormData(request, MAX_UPLOAD_BODY_BYTES);
+    if (!formRead.ok) {
       return jsonResponse(
-        { success: false, error: "Invalid multipart form payload." },
-        400
+        { success: false, error: formRead.error },
+        formRead.status
       );
     }
+    const formData = formRead.formData;
 
     const forbidden = findForbiddenResourceFields(formData.keys());
     if (forbidden.length > 0) {
@@ -578,6 +609,8 @@ Reply directly to this email to contact the customer at ${email}
       { success: false, error: "Failed to process quote request." },
       500
     );
+  } finally {
+    releaseSlot();
   }
 }
 

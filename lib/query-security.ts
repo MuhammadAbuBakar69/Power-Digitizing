@@ -1,5 +1,10 @@
 import { z } from "zod";
-import { validateResourceId, type AdminTokenPayload } from "./access-control";
+import {
+  authorizeObjectAccess,
+  validateResourceId,
+  type AdminTokenPayload,
+  type OwnedResource,
+} from "./access-control";
 
 /** Object prototype keys that must never resolve through user-controlled property access. */
 export const FORBIDDEN_OBJECT_KEYS = new Set<string>([
@@ -426,4 +431,140 @@ export function buildParameterizedFirestoreQuery(
       limit,
     },
   };
+}
+
+export interface OrderRecordLike extends OwnedResource {
+  currency: string;
+  expectedTotalCents: number;
+  paymentStatus: string;
+  fulfillmentStatus: string;
+  verifiedProviderTxId?: string;
+  paidAmountCents?: number;
+  paidCurrency?: string;
+  fulfilledAtIso?: string;
+}
+
+export interface SafeOrderView {
+  id: string;
+  ownerId: string;
+  tenantId: string;
+  currency: string;
+  expectedTotalCents: number;
+  paymentStatus: string;
+  fulfillmentStatus: string;
+  fulfilledAtIso?: string;
+}
+
+/**
+ * Restricted order projection view preserving owner + tenant isolation and omitting
+ * internal provider transaction/audit metadata from general views.
+ */
+export function projectOrderView(
+  principal: AdminTokenPayload,
+  order: OrderRecordLike
+): SafeOrderView | null {
+  const decision = authorizeObjectAccess(principal, order, "read", {
+    maskUnauthorizedAsNotFound: true,
+  });
+  if (!decision.allowed) return null;
+
+  return {
+    id: order.id,
+    ownerId: order.ownerId,
+    tenantId: order.tenantId,
+    currency: order.currency,
+    expectedTotalCents: order.expectedTotalCents,
+    paymentStatus: order.paymentStatus,
+    fulfillmentStatus: order.fulfillmentStatus,
+    fulfilledAtIso: order.fulfilledAtIso,
+  };
+}
+
+/**
+ * Scoped order query view function returning only records authorized for `principal`
+ * with bounded result count (`<= MAX_QUERY_LIMIT`).
+ */
+export function queryAuthorizedOrdersView(
+  principal: AdminTokenPayload,
+  orders: readonly OrderRecordLike[],
+  options: { paymentStatus?: string; limit?: number } = {}
+): SafeOrderView[] {
+  const cap = Math.max(
+    1,
+    Math.min(MAX_QUERY_LIMIT, Math.trunc(options.limit ?? 20))
+  );
+  const out: SafeOrderView[] = [];
+  for (const order of orders) {
+    if (options.paymentStatus && order.paymentStatus !== options.paymentStatus) {
+      continue;
+    }
+    const projected = projectOrderView(principal, order);
+    if (projected) {
+      out.push(projected);
+      if (out.length >= cap) break;
+    }
+  }
+  return out;
+}
+
+export interface FileRecordLike extends OwnedResource {
+  storageKey: string;
+  safeFilename: string;
+  mimeType: string;
+  sizeBytes: number;
+  scanStatus: string;
+  uploadedAtIso: string;
+}
+
+export interface SafeFileMetadataView {
+  id: string;
+  ownerId: string;
+  tenantId: string;
+  safeFilename: string;
+  mimeType: string;
+  sizeBytes: number;
+  scanStatus: string;
+  uploadedAtIso: string;
+}
+
+/**
+ * Restricted file view omitting internal `storageKey` paths and enforcing
+ * owner + tenant isolation.
+ */
+export function projectFileMetadataView(
+  principal: AdminTokenPayload,
+  file: FileRecordLike
+): SafeFileMetadataView | null {
+  const decision = authorizeObjectAccess(principal, file, "read", {
+    maskUnauthorizedAsNotFound: true,
+  });
+  if (!decision.allowed) return null;
+
+  return {
+    id: file.id,
+    ownerId: file.ownerId,
+    tenantId: file.tenantId,
+    safeFilename: file.safeFilename,
+    mimeType: file.mimeType,
+    sizeBytes: file.sizeBytes,
+    scanStatus: file.scanStatus,
+    uploadedAtIso: file.uploadedAtIso,
+  };
+}
+
+export function queryAuthorizedFilesView(
+  principal: AdminTokenPayload,
+  files: readonly FileRecordLike[],
+  limit = 20
+): SafeFileMetadataView[] {
+  const cap = Math.max(1, Math.min(MAX_QUERY_LIMIT, Math.trunc(limit)));
+  const out: SafeFileMetadataView[] = [];
+  for (const file of files) {
+    const projected = projectFileMetadataView(principal, file);
+    if (projected) {
+      out.push(projected);
+      if (out.length >= cap) break;
+    }
+  }
+  return out;
 }

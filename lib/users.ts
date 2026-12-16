@@ -11,6 +11,8 @@ import {
   type AdminTokenPayload,
 } from "./access-control";
 import { findUnsafeQueryKeys, parseStrictQueryParams } from "./query-security";
+import { generateCsprngPrefixedId } from "./crypto-random";
+import { verifyCsrfForCookieRequest } from "./csrf";
 
 export const VALID_ROLES = ["customer", "staff", "admin"] as const;
 export type RoleName = (typeof VALID_ROLES)[number];
@@ -357,7 +359,7 @@ export async function handleRegisterPost(
   }
 
   const nowIso = new Date().toISOString();
-  const id = `usr_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+  const id = generateCsprngPrefixedId("usr", 16);
   const passwordHash = await hashPassword(parsed.data.password);
 
   // Role and permissions are ALWAYS assigned exclusively on the server
@@ -425,6 +427,16 @@ export async function handleProfileRequest(
       { success: false, error: "Cross-origin requests are not allowed." },
       403
     );
+  }
+
+  if (method === "PATCH") {
+    const csrfCheck = await verifyCsrfForCookieRequest(request);
+    if (!csrfCheck.ok) {
+      return userJsonResponse(
+        { success: false, error: csrfCheck.error },
+        csrfCheck.status
+      );
+    }
   }
 
   const auth = await authenticateSessionRequest(request.headers);
@@ -572,6 +584,14 @@ export async function handleAdminRoleAssignPatch(
     return userJsonResponse(
       { success: false, error: "Cross-origin requests are not allowed." },
       403
+    );
+  }
+
+  const csrfCheck = await verifyCsrfForCookieRequest(request);
+  if (!csrfCheck.ok) {
+    return userJsonResponse(
+      { success: false, error: csrfCheck.error },
+      csrfCheck.status
     );
   }
 
