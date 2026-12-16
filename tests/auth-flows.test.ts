@@ -7,6 +7,7 @@ import {
   resetRevokedSessions,
   verifySessionToken,
 } from "../lib/access-control";
+import { CSRF_COOKIE_NAME } from "../lib/csrf";
 import {
   AtomicAuthChallengeStore,
   handleLoginPost,
@@ -435,7 +436,10 @@ describe("Two-factor authentication (2FA) & logout session revocation", () => {
       { userStore, challengeStore }
     );
     assert.equal(verify2faRes.status, 200);
-    const sessionToken = extractCookieToken(verify2faRes.headers.get("set-cookie"));
+    const verify2faCookies = verify2faRes.headers.get("set-cookie");
+    const sessionToken = extractCookieToken(verify2faCookies);
+    const csrfMatch = verify2faCookies?.match(new RegExp(`${CSRF_COOKIE_NAME}=([^;]+)`));
+    const csrfToken = csrfMatch ? decodeURIComponent(csrfMatch[1]) : "";
     const verifiedClaims = await verifySessionToken(sessionToken);
     assert.equal(verifiedClaims.authenticated, true);
     if (verifiedClaims.authenticated && verifiedClaims.authorized) {
@@ -461,14 +465,15 @@ describe("Two-factor authentication (2FA) & logout session revocation", () => {
     );
     assert.equal(replay2faRes.status, 401);
 
-    // Logout revokes session token
+    // Logout revokes session token (requires valid double-submit CSRF token)
     const logoutRes = await handleLogoutPost(
       new Request("https://powerdigitizing.com/api/auth/logout", {
         method: "POST",
         headers: {
           host: "powerdigitizing.com",
           origin: "https://powerdigitizing.com",
-          cookie: `${ADMIN_SESSION_COOKIE}=${encodeURIComponent(sessionToken)}`,
+          "x-csrf-token": csrfToken,
+          cookie: `${ADMIN_SESSION_COOKIE}=${encodeURIComponent(sessionToken)}; ${CSRF_COOKIE_NAME}=${encodeURIComponent(csrfToken)}`,
         },
       })
     );

@@ -15,6 +15,11 @@ import {
   readBoundedJsonBody,
 } from "./request-guards";
 import { verifyCsrfForCookieRequest } from "./csrf";
+import {
+  SsrfBlockedError,
+  safeOutboundFetch,
+  validateOutboundUrl,
+} from "./ssrf-guard";
 
 export type PaymentStatus = "unpaid" | "pending" | "paid" | "failed" | "refunded";
 export type FulfillmentStatus = "unfulfilled" | "fulfilled";
@@ -253,9 +258,26 @@ export async function fetchProviderTransaction(
     };
   }
 
-  const apiBase = (
+  const rawApiBase = (
     process.env.PAYMENT_PROVIDER_API_BASE || "https://api.stripe.com"
   ).replace(/\/+$/, "");
+
+  const allowedPaymentHosts = (process.env.ALLOWED_PAYMENT_HOSTS ?? "api.stripe.com")
+    .split(",")
+    .map((h) => h.trim())
+    .filter(Boolean);
+
+  const baseCheck = validateOutboundUrl(rawApiBase, {
+    allowedHosts: allowedPaymentHosts,
+  });
+  if (!baseCheck.ok) {
+    return {
+      ok: false,
+      status: 502,
+      error: "Payment provider destination failed outbound security validation.",
+    };
+  }
+  const apiBase = baseCheck.url.origin;
 
   const isSession = idCheck.value.startsWith("cs_");
   const isIntent = idCheck.value.startsWith("pi_");
@@ -272,13 +294,20 @@ export async function fetchProviderTransaction(
     : `${apiBase}/v1/payment_intents/${encodeURIComponent(idCheck.value)}`;
 
   try {
-    const res = await fetch(endpoint, {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
+    const res = await safeOutboundFetch(
+      endpoint,
+      {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+        },
       },
-      signal: AbortSignal.timeout(DEFAULT_EXTERNAL_FETCH_TIMEOUT_MS),
-    });
+      {
+        allowedHosts: allowedPaymentHosts,
+        timeoutMs: DEFAULT_EXTERNAL_FETCH_TIMEOUT_MS,
+        allowSameHostRedirects: false,
+      }
+    );
 
     if (!res.ok) {
       return {
@@ -344,7 +373,14 @@ export async function fetchProviderTransaction(
         currency,
       },
     };
-  } catch {
+  } catch (err) {
+    if (err instanceof SsrfBlockedError) {
+      return {
+        ok: false,
+        status: 502,
+        error: "Blocked unsafe payment provider redirect or destination.",
+      };
+    }
     return {
       ok: false,
       status: 502,

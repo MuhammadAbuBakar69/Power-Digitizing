@@ -1,18 +1,37 @@
+import { validateOutboundUrl } from "./ssrf-guard";
+
+const ALLOWED_IMAGE_CDN_HOSTS = [
+  "images.unsplash.com",
+  "powerdigitizing.com",
+  "*.powerdigitizing.com",
+  "theamericanpatches.com",
+  "*.theamericanpatches.com",
+] as const;
+
 /**
- * Utility to resolve image URLs with optional CDN support.
- * If NEXT_PUBLIC_CDN_URL is configured (e.g., "https://cdn.powerdigitizing.com"),
- * the path will be served from the CDN. Otherwise, it serves from the local Next.js public directory.
+ * Resolve image URLs with strict CDN / destination allowlisting.
+ * Rejects `http://`, internal/metadata destinations, traversal paths, and untrusted hosts.
  */
 export function getImageUrl(path: string): string {
-  if (!path) return "";
-  if (path.startsWith("http://") || path.startsWith("https://")) {
-    return path;
+  const trimmed = (path ?? "").trim();
+  if (!trimmed || trimmed.includes("..") || trimmed.includes("\\")) return "";
+
+  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+    const check = validateOutboundUrl(trimmed, {
+      allowedHosts: ALLOWED_IMAGE_CDN_HOSTS,
+    });
+    return check.ok ? check.url.toString() : "";
   }
-  const cdnBase = process.env.NEXT_PUBLIC_CDN_URL;
+
+  const normalizedPath = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  const cdnBase = (process.env.NEXT_PUBLIC_CDN_URL ?? "").trim();
   if (cdnBase) {
-    const cleanBase = cdnBase.endsWith("/") ? cdnBase.slice(0, -1) : cdnBase;
-    const cleanPath = path.startsWith("/") ? path : `/${path}`;
-    return `${cleanBase}${cleanPath}`;
+    const baseCheck = validateOutboundUrl(cdnBase, {
+      allowedHosts: ALLOWED_IMAGE_CDN_HOSTS,
+    });
+    if (baseCheck.ok) {
+      return `${baseCheck.url.origin}${normalizedPath}`;
+    }
   }
-  return path.startsWith("/") ? path : `/${path}`;
+  return normalizedPath;
 }

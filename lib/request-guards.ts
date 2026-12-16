@@ -1,3 +1,5 @@
+import { safeOutboundFetch, validateOutboundUrl } from "./ssrf-guard";
+
 export const MAX_URL_LENGTH = 2048;
 export const MAX_JSON_BODY_BYTES = 64 * 1024; // 64 KB
 export const MAX_AI_BODY_BYTES = 128 * 1024; // 128 KB
@@ -201,18 +203,32 @@ export class UpstashRedisRateLimitStore implements DistributedRateLimitStore {
     const baseUrl = this.restUrl.replace(/\/+$/, "");
 
     try {
-      const res = await fetch(`${baseUrl}/pipeline`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${this.restToken}`,
-          "Content-Type": "application/json",
-        },
-        signal: AbortSignal.timeout(this.timeoutMs),
-        body: JSON.stringify([
-          ["INCR", namespacedKey],
-          ["PTTL", namespacedKey],
-        ]),
+      const urlCheck = validateOutboundUrl(baseUrl, {
+        allowedHosts: ["*.upstash.io"],
       });
+      if (!urlCheck.ok) {
+        throw new Error(urlCheck.error);
+      }
+
+      const res = await safeOutboundFetch(
+        `${urlCheck.url.origin}/pipeline`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${this.restToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify([
+            ["INCR", namespacedKey],
+            ["PTTL", namespacedKey],
+          ]),
+        },
+        {
+          allowedHosts: ["*.upstash.io"],
+          timeoutMs: this.timeoutMs,
+          allowSameHostRedirects: false,
+        }
+      );
 
       if (!res.ok) {
         throw new Error(`Redis rate-limit HTTP ${res.status}`);
@@ -224,11 +240,18 @@ export class UpstashRedisRateLimitStore implements DistributedRateLimitStore {
 
       if (count === 1 || pttl < 0) {
         pttl = windowMs;
-        await fetch(`${baseUrl}/pexpire/${encodeURIComponent(namespacedKey)}/${windowMs}`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${this.restToken}` },
-          signal: AbortSignal.timeout(this.timeoutMs),
-        }).catch(() => undefined);
+        await safeOutboundFetch(
+          `${urlCheck.url.origin}/pexpire/${encodeURIComponent(namespacedKey)}/${windowMs}`,
+          {
+            method: "POST",
+            headers: { Authorization: `Bearer ${this.restToken}` },
+          },
+          {
+            allowedHosts: ["*.upstash.io"],
+            timeoutMs: this.timeoutMs,
+            allowSameHostRedirects: false,
+          }
+        ).catch(() => undefined);
       }
 
       if (count > limit) {

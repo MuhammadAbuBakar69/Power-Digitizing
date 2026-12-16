@@ -26,6 +26,9 @@
     "lib/query-security.ts",
     "lib/request-guards.ts",
     "lib/crypto-random.ts",
+    "lib/csrf.ts",
+    "lib/ssrf-guard.ts",
+    "lib/cdn.ts",
     "tests/**/*.ts"
   ]
 }

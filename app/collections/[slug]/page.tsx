@@ -5,6 +5,7 @@ import { notFound, redirect } from "next/navigation";
 import { getSite } from "@/lib/tenant";
 import { jsonLdString } from "@/lib/seo";
 import { safeRecordLookup, validateSlug } from "@/lib/query-security";
+import { sanitizeSafeRedirectTarget } from "@/lib/ssrf-guard";
 import {
   CheckCircle2,
   ChevronRight,
@@ -1049,7 +1050,7 @@ export default async function CollectionDetailPage({
   const slug = slugCheck.value;
   const aliasTarget = safeRecordLookup(SLUG_ALIASES, slug);
   if (aliasTarget) {
-    redirect(`/collections/${aliasTarget}`);
+    redirect(sanitizeSafeRedirectTarget(`/collections/${aliasTarget}`));
   }
   const site = await getSite();
   const collection = site.collections.find((c) => c.slug === slug);

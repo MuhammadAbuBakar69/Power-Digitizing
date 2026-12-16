@@ -14,6 +14,7 @@ import {
   verifyAdminSessionToken,
   verifySessionToken,
 } from "../lib/access-control";
+import { CSRF_COOKIE_NAME } from "../lib/csrf";
 import {
   AtomicAuthChallengeStore,
   InMemoryRefreshTokenStore,
@@ -283,17 +284,20 @@ describe("Key management, rotation & refresh-token rotation workflow", () => {
     const loginCookies = loginRes.headers.get("set-cookie");
     const session1 = extractCookie(loginCookies, ADMIN_SESSION_COOKIE);
     const refresh1 = extractCookie(loginCookies, REFRESH_TOKEN_COOKIE);
+    const csrf1 = extractCookie(loginCookies, CSRF_COOKIE_NAME);
     assert.ok(session1.length > 20);
     assert.ok(refresh1.length > 20);
+    assert.ok(csrf1.length > 20);
 
-    // Refresh #1 succeeds and rotates both access and refresh tokens
+    // Refresh #1 succeeds and rotates access, refresh, and CSRF tokens
     const refreshRes1 = await handleRefreshPost(
       new Request("https://powerdigitizing.com/api/auth/refresh", {
         method: "POST",
         headers: {
           host: "powerdigitizing.com",
           origin: "https://powerdigitizing.com",
-          cookie: `${REFRESH_TOKEN_COOKIE}=${encodeURIComponent(refresh1)}`,
+          "x-csrf-token": csrf1,
+          cookie: `${REFRESH_TOKEN_COOKIE}=${encodeURIComponent(refresh1)}; ${CSRF_COOKIE_NAME}=${encodeURIComponent(csrf1)}`,
         },
       }),
       { userStore, refreshStore }
@@ -302,6 +306,7 @@ describe("Key management, rotation & refresh-token rotation workflow", () => {
     const rotCookies = refreshRes1.headers.get("set-cookie");
     const session2 = extractCookie(rotCookies, ADMIN_SESSION_COOKIE);
     const refresh2 = extractCookie(rotCookies, REFRESH_TOKEN_COOKIE);
+    const csrf2 = extractCookie(rotCookies, CSRF_COOKIE_NAME);
     assert.notEqual(refresh2, refresh1);
     assert.notEqual(session2, session1);
 
@@ -312,7 +317,8 @@ describe("Key management, rotation & refresh-token rotation workflow", () => {
         headers: {
           host: "powerdigitizing.com",
           origin: "https://powerdigitizing.com",
-          cookie: `${REFRESH_TOKEN_COOKIE}=${encodeURIComponent(refresh1)}`,
+          "x-csrf-token": csrf2,
+          cookie: `${REFRESH_TOKEN_COOKIE}=${encodeURIComponent(refresh1)}; ${CSRF_COOKIE_NAME}=${encodeURIComponent(csrf2)}`,
         },
       }),
       { userStore, refreshStore }
@@ -326,7 +332,8 @@ describe("Key management, rotation & refresh-token rotation workflow", () => {
         headers: {
           host: "powerdigitizing.com",
           origin: "https://powerdigitizing.com",
-          cookie: `${REFRESH_TOKEN_COOKIE}=${encodeURIComponent(refresh2)}`,
+          "x-csrf-token": csrf2,
+          cookie: `${REFRESH_TOKEN_COOKIE}=${encodeURIComponent(refresh2)}; ${CSRF_COOKIE_NAME}=${encodeURIComponent(csrf2)}`,
         },
       }),
       { userStore, refreshStore }
@@ -377,6 +384,7 @@ describe("Key management, rotation & refresh-token rotation workflow", () => {
     const cookies = loginRes.headers.get("set-cookie");
     const sessionToken = extractCookie(cookies, ADMIN_SESSION_COOKIE);
     const refreshToken = extractCookie(cookies, REFRESH_TOKEN_COOKIE);
+    const csrfToken = extractCookie(cookies, CSRF_COOKIE_NAME);
 
     const logoutRes = await handleLogoutPost(
       new Request("https://powerdigitizing.com/api/auth/logout", {
@@ -384,7 +392,8 @@ describe("Key management, rotation & refresh-token rotation workflow", () => {
         headers: {
           host: "powerdigitizing.com",
           origin: "https://powerdigitizing.com",
-          cookie: `${ADMIN_SESSION_COOKIE}=${encodeURIComponent(sessionToken)}; ${REFRESH_TOKEN_COOKIE}=${encodeURIComponent(refreshToken)}`,
+          "x-csrf-token": csrfToken,
+          cookie: `${ADMIN_SESSION_COOKIE}=${encodeURIComponent(sessionToken)}; ${REFRESH_TOKEN_COOKIE}=${encodeURIComponent(refreshToken)}; ${CSRF_COOKIE_NAME}=${encodeURIComponent(csrfToken)}`,
         },
       }),
       { refreshStore }
@@ -397,7 +406,8 @@ describe("Key management, rotation & refresh-token rotation workflow", () => {
         headers: {
           host: "powerdigitizing.com",
           origin: "https://powerdigitizing.com",
-          cookie: `${REFRESH_TOKEN_COOKIE}=${encodeURIComponent(refreshToken)}`,
+          "x-csrf-token": csrfToken,
+          cookie: `${REFRESH_TOKEN_COOKIE}=${encodeURIComponent(refreshToken)}; ${CSRF_COOKIE_NAME}=${encodeURIComponent(csrfToken)}`,
         },
       }),
       { userStore, refreshStore }

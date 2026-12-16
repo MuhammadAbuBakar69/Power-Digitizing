@@ -5,6 +5,7 @@ import {
   sanitizeHref,
 } from "./xss";
 import { DEFAULT_EXTERNAL_FETCH_TIMEOUT_MS } from "./request-guards";
+import { safeOutboundFetch } from "./ssrf-guard";
 
 export const RESEND_API_URL = "https://api.resend.com/emails";
 
@@ -93,24 +94,31 @@ export async function sendResendEmail(params: {
   }
 
   try {
-    const response = await fetch(RESEND_API_URL, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${params.resendKey}`,
-        "Content-Type": "application/json",
-        "User-Agent": "PowerDigitizing-Mailer/2.0",
+    const response = await safeOutboundFetch(
+      RESEND_API_URL,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${params.resendKey}`,
+          "Content-Type": "application/json",
+          "User-Agent": "PowerDigitizing-Mailer/2.0",
+        },
+        body: JSON.stringify({
+          from: params.from,
+          to: params.to,
+          reply_to: params.replyTo || undefined,
+          subject: params.subject,
+          html: params.html,
+          text: params.text,
+          attachments: params.attachments?.length ? params.attachments : undefined,
+        }),
       },
-      signal: AbortSignal.timeout(DEFAULT_EXTERNAL_FETCH_TIMEOUT_MS),
-      body: JSON.stringify({
-        from: params.from,
-        to: params.to,
-        reply_to: params.replyTo || undefined,
-        subject: params.subject,
-        html: params.html,
-        text: params.text,
-        attachments: params.attachments?.length ? params.attachments : undefined,
-      }),
-    });
+      {
+        allowedHosts: ["api.resend.com"],
+        timeoutMs: DEFAULT_EXTERNAL_FETCH_TIMEOUT_MS,
+        allowSameHostRedirects: false,
+      }
+    );
 
     const data = await response.json().catch(() => ({}));
     if (response.ok && data.id) {
